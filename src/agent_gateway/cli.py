@@ -11,13 +11,13 @@ from agent_gateway.agent import Agent, Step
 from agent_gateway.config import Settings
 from agent_gateway.ledger import LedgerClient
 from agent_gateway.llm import OllamaChat
-from agent_gateway.tools import ToolRegistry, balance_tool
+from agent_gateway.tools import ledger_tools
 
 
 def build_agent(settings: Settings, on_step=None) -> Agent:
     ledger = LedgerClient(settings.ledger_url, settings.ledger_token)
-    tools = ToolRegistry([balance_tool(ledger, settings.account_id)])
-    return Agent(OllamaChat(settings.ollama_url, settings.model), tools, on_step=on_step)
+    return Agent(OllamaChat(settings.ollama_url, settings.model), ledger_tools(ledger, settings.account_id),
+                 on_step=on_step)
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -35,6 +35,8 @@ def main(argv: list[str] | None = None) -> None:
             print(f"{t} model asks for tool: {step.name}({json.dumps(step.data)})")
         elif step.kind == "tool_result":
             print(f"{t} tool result:          {json.dumps(step.data, ensure_ascii=False)}")
+        elif step.kind == "correction":
+            print(f"{t} correction: model wrote a tool call as text; asked it to use a real call")
         elif step.kind == "stopped":
             print(f"{t} STOPPED: {step.name}")
 

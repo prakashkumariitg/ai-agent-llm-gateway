@@ -1,16 +1,41 @@
-"""Tools the model may ask for. The model only *requests* a call; this code decides and executes.
+"""Tools the model may ask for. The model only *requests* a call; this code checks it and executes it.
 
-A tool's result is always a dict. Failures come back as {"error": ...} so the model can tell the user,
-instead of crashing the loop or inventing data.
+Every call passes two checks before touching the ledger:
+  1. shape: arguments are validated against the tool's JSON schema (types, ranges, enums, id patterns, no extras);
+  2. permission: the data must belong to the signed-in user (prevents IDOR).
+Results are always dicts. Failures come back as {"error": <code>, ...} with a hint the model can act on.
 """
 
 from __future__ import annotations
 
+import json
 from collections.abc import Callable
 from dataclasses import dataclass
 
+from jsonschema import Draft202012Validator
+
 from agent_gateway.ledger import LedgerClient, LedgerError
 from agent_gateway.money import format_inr
+
+TRANSFER_ID_PATTERN = "^trf_[0-9A-HJKMNP-TV-Z]{26}$"
+# Errors the model caused and can fix by calling again differently. They count against the correction budget.
+CORRECTABLE_ERRORS = {"invalid_arguments", "unknown_tool"}
+
+STATUS_MEANING = {
+    "posted": "Completed: the money has moved.",
+    "held": "On hold for a fraud review. The money is reserved, not sent yet. It will be sent, cancelled, "
+            "or returned automatically if not reviewed before hold_expires_at.",
+    "voided": "Cancelled after a hold. The reserved money was returned.",
+    "expired": "The hold was not reviewed in time, so the reserved money was returned.",
+    "blocked": "Stopped by fraud checks. No money moved.",
+}
+
+
+class ToolError(Exception):
+    def __init__(self, code: str, detail: str) -> None:
+        super().__init__(detail)
+        self.code = code
+        self.detail = detail
 
 
 @dataclass(frozen=True)
@@ -30,21 +55,69 @@ class ToolRegistry:
     def __init__(self, tools: list[Tool]) -> None:
         self._tools = {t.name: t for t in tools}
 
+    @property
+    def names(self) -> list[str]:
+        return sorted(self._tools)
+
     def schemas(self) -> list[dict]:
         return [t.schema() for t in self._tools.values()]
 
     def run(self, name: str, arguments: object) -> dict:
         tool = self._tools.get(name)
         if tool is None:
-            return {"error": f"unknown tool '{name}'. Available tools: {sorted(self._tools)}"}
+            return {"error": "unknown_tool", "detail": f"there is no tool named '{name}'",
+                    "hint": f"Use one of: {', '.join(self.names)}."}
         if not isinstance(arguments, dict):
-            return {"error": "arguments must be a JSON object"}
+            return {"error": "invalid_arguments", "problems": ["arguments must be a JSON object"],
+                    "hint": f"Call {name} again with a JSON object of arguments."}
+        problems = sorted(_describe(e) for e in Draft202012Validator(tool.parameters).iter_errors(arguments))
+        if problems:
+            return {"error": "invalid_arguments", "problems": problems,
+                    "hint": f"Call {name} again with corrected arguments. Allowed arguments: "
+                            f"{json.dumps(tool.parameters.get('properties', {}))}"}
         try:
             return tool.handler(arguments)
+        except ToolError as e:
+            return {"error": e.code, "detail": e.detail}
         except LedgerError as e:
-            return {"error": f"the ledger returned {e.status} {e.code}", "detail": e.detail}
+            return {"error": "ledger_error", "detail": f"the ledger returned {e.status} {e.code}"}
         except Exception as e:  # noqa: BLE001 - any failure becomes a tool error the model can report
-            return {"error": f"{name} failed: {type(e).__name__}"}
+            return {"error": "tool_failed", "detail": f"{name} failed: {type(e).__name__}"}
+
+
+def _describe(error) -> str:
+    where = "/".join(str(p) for p in error.absolute_path) or "arguments"
+    return f"{where}: {error.message}"
+
+
+class _Names:
+    """Counterparty names, looked up once per account per question."""
+
+    def __init__(self, ledger: LedgerClient) -> None:
+        self._ledger = ledger
+        self._cache: dict[str, str] = {}
+
+    def of(self, account_id: str) -> str:
+        if account_id not in self._cache:
+            try:
+                self._cache[account_id] = self._ledger.get_account(account_id)["owner_name"]
+            except LedgerError:
+                self._cache[account_id] = account_id
+        return self._cache[account_id]
+
+
+def _summary(t: dict, account_id: str, names: _Names) -> dict:
+    sent = t["source_account_id"] == account_id
+    other = t["destination_account_id"] if sent else t["source_account_id"]
+    return {
+        "transfer_id": t["id"],
+        "date": t["created_at"][:10],
+        "direction": "sent" if sent else "received",
+        "amount": format_inr(t["amount"]),
+        "counterparty": names.of(other),
+        "description": t.get("description") or "",
+        "status": t["status"],
+    }
 
 
 def balance_tool(ledger: LedgerClient, account_id: str) -> Tool:
@@ -62,8 +135,91 @@ def balance_tool(ledger: LedgerClient, account_id: str) -> Tool:
 
     return Tool(
         name="get_balance",
-        description=("Get the signed-in user's current account balance. Returns rupee amounts: "
-                     "'available' is what they can spend now; 'pending_debits' is money held for review."),
-        parameters={"type": "object", "properties": {}, "required": []},
+        description=("Get the signed-in user's current balance. Returns rupee amounts: 'available' is what "
+                     "they can spend now; 'pending_debits' is money on hold for a fraud review."),
+        parameters={"type": "object", "properties": {}, "additionalProperties": False},
         handler=handler,
     )
+
+
+def list_transactions_tool(ledger: LedgerClient, account_id: str) -> Tool:
+    def handler(args: dict) -> dict:
+        limit = args.get("limit", 5)
+        direction = args.get("direction", "all")
+        fetch = limit if direction == "all" else 50          # the API has no direction filter
+        page = ledger.list_transfers(account_id, limit=fetch, status=args.get("status"))
+        names = _Names(ledger)
+        rows = [_summary(t, account_id, names) for t in page["data"]]
+        if direction != "all":
+            rows = [r for r in rows if r["direction"] == direction]
+        return {"transactions": rows[:limit],
+                "more_available": bool(page.get("has_more")) or len(rows) > limit}
+
+    return Tool(
+        name="list_transactions",
+        description=("List the signed-in user's recent transactions, newest first, with transfer_id, date, "
+                     "direction (sent/received), amount, counterparty, description and status. Use it to "
+                     "find a payment the user is asking about."),
+        parameters={
+            "type": "object",
+            "properties": {
+                "limit": {"type": "integer", "minimum": 1, "maximum": 10,
+                          "description": "How many transactions to return (default 5)."},
+                "direction": {"type": "string", "enum": ["sent", "received", "all"],
+                              "description": "Only money sent, only money received, or all (default)."},
+                "status": {"type": "string", "enum": ["posted", "held", "voided", "expired", "blocked"],
+                           "description": "Only transactions with this status."},
+            },
+            "additionalProperties": False,
+        },
+        handler=handler,
+    )
+
+
+def explain_transaction_tool(ledger: LedgerClient, account_id: str) -> Tool:
+    def handler(args: dict) -> dict:
+        transfer_id = args["transfer_id"]
+        not_found = ToolError("not_found", f"no transaction {transfer_id} was found on the user's account")
+        try:
+            t = ledger.get_transfer(transfer_id)
+        except LedgerError as e:
+            if e.status == 404:
+                raise not_found from e
+            raise
+        # Permission check: the same answer as "doesn't exist", so nobody can probe which ids exist (IDOR).
+        if account_id not in (t["source_account_id"], t["destination_account_id"]):
+            raise not_found
+        result = _summary(t, account_id, _Names(ledger))
+        result["status_meaning"] = STATUS_MEANING.get(t["status"], t["status"])
+        risk = t.get("risk") or {}
+        if risk:
+            result["fraud_check"] = {
+                "decision": risk.get("decision"),
+                "checked_by": "fraud model" if risk.get("source") == "model" else "backup rules",
+                "reasons": [r["detail"] for r in risk.get("reasons", [])],
+            }
+        if t["status"] == "held" and t.get("hold_expires_at"):
+            result["hold_expires_at"] = t["hold_expires_at"]
+        return result
+
+    return Tool(
+        name="explain_transaction",
+        description=("Explain one transaction: its status in plain language and, if it was held or blocked, "
+                     "the fraud check's reasons. Only use a transfer_id returned by list_transactions or "
+                     "given by the user; never invent one."),
+        parameters={
+            "type": "object",
+            "properties": {
+                "transfer_id": {"type": "string", "pattern": TRANSFER_ID_PATTERN,
+                                "description": "Transfer id, e.g. trf_01JF8R0P9Q8R7S6T5V4W3X2Y1Z"},
+            },
+            "required": ["transfer_id"],
+            "additionalProperties": False,
+        },
+        handler=handler,
+    )
+
+
+def ledger_tools(ledger: LedgerClient, account_id: str) -> ToolRegistry:
+    return ToolRegistry([balance_tool(ledger, account_id), list_transactions_tool(ledger, account_id),
+                         explain_transaction_tool(ledger, account_id)])

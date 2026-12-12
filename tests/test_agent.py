@@ -65,15 +65,16 @@ def test_unknown_tool_is_reported_back_to_the_model_not_crashed():
 
     result = agent(llm).run("Send ₹1 to Ravi")
 
-    error = json.loads(llm.requests[1][-1]["content"])["error"]
-    assert "unknown tool 'transfer_money'" in error
+    result_msg = json.loads(llm.requests[1][-1]["content"])
+    assert result_msg["error"] == "unknown_tool"
+    assert "get_balance" in result_msg["hint"]
     assert result.stopped_reason == "answered"
 
 
 def test_non_object_arguments_are_rejected():
     llm = ScriptedLLM(call("get_balance", "not json"), LLMReply("Sorry."))
     agent(llm).run("balance?")
-    assert "must be a JSON object" in json.loads(llm.requests[1][-1]["content"])["error"]
+    assert "must be a JSON object" in json.loads(llm.requests[1][-1]["content"])["problems"][0]
 
 
 def test_ledger_error_becomes_a_tool_error():
@@ -83,26 +84,48 @@ def test_ledger_error_becomes_a_tool_error():
     agent(llm, ledger).run("balance?")
 
     result = json.loads(llm.requests[1][-1]["content"])
-    assert result["error"] == "the ledger returned 404 not_found"
+    assert result == {"error": "ledger_error", "detail": "the ledger returned 404 not_found"}
 
 
-def test_same_call_twice_in_a_row_stops_the_loop():
-    llm = ScriptedLLM(call(), call(), LLMReply("never reached"))
+def test_repeated_call_is_not_rerun_and_the_model_is_pointed_at_the_result():
+    seen = []
+    llm = ScriptedLLM(call(), call(), LLMReply("Your available balance is ₹4,874.50."))
+
+    result = agent(llm, fake_ledger(seen=seen)).run("balance?")
+
+    assert result.stopped_reason == "answered"
+    assert len(seen) == 1                                       # the ledger was called once
+    assert json.loads(llm.requests[2][-1]["content"])["error"] == "repeated_call"
+
+
+def test_repeating_beyond_the_correction_budget_stops_the_loop():
+    llm = ScriptedLLM(*[call() for _ in range(5)])
     result = agent(llm).run("balance?")
     assert result.stopped_reason == "repeated_call"
     assert "couldn't complete" in result.answer
 
 
+def test_only_the_first_of_several_calls_in_one_turn_runs():
+    llm = ScriptedLLM(LLMReply("", [ToolCall("get_balance", {}), ToolCall("made_up_tool", {"x": 1})]),
+                      LLMReply("Your available balance is ₹4,874.50."))
+
+    result = agent(llm).run("balance?")
+
+    assert [s.name for s in result.steps if s.kind == "tool_call"] == ["get_balance"]
+    assert len(llm.requests[1][-2]["tool_calls"]) == 1          # history holds only the call that ran
+    assert "error" not in json.loads(llm.requests[1][-1]["content"])
+
+
 def test_max_steps_stops_the_loop():
     llm = ScriptedLLM(*[call(args={"n": i}) for i in range(10)])
-    result = agent(llm, max_steps=3).run("balance?")
+    result = agent(llm, max_steps=3, max_corrections=10).run("balance?")
     assert result.stopped_reason == "max_steps"
     assert len(llm.requests) == 3
 
 
 def test_time_limit_stops_the_loop():
     times = iter([0.0, 0.0, 61.0])
-    llm = ScriptedLLM(call(args={"n": 1}), call(args={"n": 2}))
+    llm = ScriptedLLM(call(), call("get_balance", {"again": True}))
     result = agent(llm, clock=lambda: next(times)).run("balance?")
     assert result.stopped_reason == "timeout"
 
@@ -111,6 +134,7 @@ def test_balance_tool_takes_no_account_argument():
     """The model can't choose whose balance to read: the schema has no account parameter."""
     schema = balance_tool(fake_ledger(), ACCOUNT).schema()["function"]["parameters"]
     assert schema["properties"] == {}
+    assert schema["additionalProperties"] is False
 
 
 @pytest.mark.parametrize("paise,text", [

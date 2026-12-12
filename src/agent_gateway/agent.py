@@ -1,17 +1,19 @@
 """The agent loop, by hand: ask the model, run the tools it requests, feed results back, repeat until it answers.
 
-Hard limits stop runaway loops: max steps, a time budget, and the same call repeated twice in a row.
+Hard limits stop runaway loops: max steps, a time budget, the same call repeated twice in a row, and a budget of
+corrections (bad tool calls the model is asked to fix).
 """
 
 from __future__ import annotations
 
 import json
+import re
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
 from agent_gateway.llm import ChatModel
-from agent_gateway.tools import ToolRegistry
+from agent_gateway.tools import CORRECTABLE_ERRORS, ToolRegistry
 
 SYSTEM_PROMPT = """You are the support assistant of a payment app. You help the signed-in user with \
 questions about their own account.
@@ -27,7 +29,7 @@ Rules:
 
 @dataclass(frozen=True)
 class Step:
-    kind: str           # "tool_call" | "tool_result" | "answer" | "stopped"
+    kind: str           # "tool_call" | "tool_result" | "correction" | "answer" | "stopped"
     name: str
     data: object
 
@@ -35,13 +37,14 @@ class Step:
 @dataclass
 class AgentResult:
     answer: str
-    stopped_reason: str  # "answered" | "max_steps" | "timeout" | "repeated_call"
+    stopped_reason: str  # "answered" | "max_steps" | "timeout" | "repeated_call" | "invalid_tool_calls"
     steps: list[Step] = field(default_factory=list)
 
 
 class Agent:
     def __init__(self, llm: ChatModel, tools: ToolRegistry, system_prompt: str = SYSTEM_PROMPT,
-                 max_steps: int = 6, time_limit_s: float = 60.0,
+                 max_steps: int = 6, time_limit_s: float = 60.0, max_corrections: int = 2,
+                 parallel_tool_calls: bool = False,
                  on_step: Callable[[Step], None] | None = None,
                  clock: Callable[[], float] = time.monotonic) -> None:
         self.llm = llm
@@ -49,6 +52,8 @@ class Agent:
         self.system_prompt = system_prompt
         self.max_steps = max_steps
         self.time_limit_s = time_limit_s
+        self.max_corrections = max_corrections
+        self.parallel_tool_calls = parallel_tool_calls
         self.on_step = on_step or (lambda step: None)
         self.clock = clock
 
@@ -58,6 +63,7 @@ class Agent:
         steps: list[Step] = []
         started = self.clock()
         last_call: tuple[str, str] | None = None
+        corrections = 0
 
         def record(step: Step) -> None:
             steps.append(step)
@@ -74,19 +80,40 @@ class Agent:
 
             reply = self.llm.chat(messages, self.tools.schemas())
 
-            if not reply.tool_calls:                       # no tool requested: this is the final answer
+            if not reply.tool_calls:
+                # A small model sometimes *writes* a call ("get_balance()") instead of making one. Nudge it once.
+                if self._looks_like_text_tool_call(reply.content) and corrections < self.max_corrections:
+                    corrections += 1
+                    record(Step("correction", "text_tool_call", reply.content))
+                    messages.append({"role": "assistant", "content": reply.content})
+                    messages.append({"role": "user", "content": (
+                        "That was plain text, not a tool call. If you need data, call the tool using the "
+                        "tool-calling format; otherwise give your final answer.")})
+                    continue
+                # No tool requested: this is the final answer.
                 answer = reply.content or "Sorry, I don't have an answer to that."
                 record(Step("answer", "", answer))
                 return AgentResult(answer, "answered", steps)
 
-            # Keep the model's request in the history, then run each call and append its result.
+            # Small models do better one step at a time: run only the first call (like parallel_tool_calls=false).
+            # The history records just that call, so dropped extra calls leave no confusing errors behind.
+            calls = reply.tool_calls if self.parallel_tool_calls else reply.tool_calls[:1]
             messages.append({"role": "assistant", "content": reply.content,
                              "tool_calls": [{"function": {"name": c.name, "arguments": c.arguments}}
-                                            for c in reply.tool_calls]})
-            for call in reply.tool_calls:
+                                            for c in calls]})
+            for call in calls:
                 signature = (call.name, json.dumps(call.arguments, sort_keys=True, default=str))
                 if signature == last_call:
-                    return stop("repeated_call")
+                    # Same call again: don't re-run it. Point the model at the result it already has.
+                    corrections += 1
+                    if corrections > self.max_corrections:
+                        return stop("repeated_call")
+                    record(Step("correction", "repeated_call", call.arguments))
+                    messages.append({"role": "tool", "tool_name": call.name, "content": json.dumps({
+                        "error": "repeated_call",
+                        "detail": "You already made this exact call; its result is above. "
+                                  "Use it to answer the user now."})})
+                    continue
                 last_call = signature
 
                 record(Step("tool_call", call.name, call.arguments))
@@ -94,5 +121,16 @@ class Agent:
                 record(Step("tool_result", call.name, result))
                 messages.append({"role": "tool", "tool_name": call.name,
                                  "content": json.dumps(result, ensure_ascii=False)})
+                if result.get("error") in CORRECTABLE_ERRORS:
+                    corrections += 1
+                    if corrections > self.max_corrections:
+                        return stop("invalid_tool_calls")
 
         return stop("max_steps")
+
+    def _looks_like_text_tool_call(self, content: str) -> bool:
+        names = "|".join(re.escape(n) for n in self.tools.names)
+        if not content or not names:
+            return False
+        return bool(re.search(rf"\b(?:{names})\s*\(", content)
+                    or re.search(rf'"name"\s*:\s*"(?:{names})"', content))
