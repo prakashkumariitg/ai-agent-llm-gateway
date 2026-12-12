@@ -4,8 +4,8 @@ A customer-support agent that answers questions about payments and can raise dis
 [payment ledger](../2-payment-ledger-fraud-detection), but **cannot move money without a human's confirmation**.
 Requests go through a hand-written LLM gateway with provider fallback, rate limiting and cost tracking.
 
-> Status: **agent with 5 validated tools and a confirmation gate** (19 Dec 2026), running locally on Qwen3 4B
-> via Ollama.
+> Status: **agent with 5 validated tools and a confirmation gate, running on the real ledger** (20 Dec 2026),
+> locally on Qwen3 4B via Ollama.
 
 ## Try it
 
@@ -39,6 +39,30 @@ The assistant prepared a request: Open a dispute on your ₹125.50 transfer to R
 Confirm? [y/N] y
 Confirmed by you. Status: executed; result: {'dispute_id': 'dsp_01JFA...001'}
 ```
+
+## On the real ledger
+
+The agent was built against the Prism mock of the contract. Connecting it to the real Java ledger exposed
+**contract drift**: the mock served `GET /v1/transfers`, but the real ledger hadn't implemented it, so
+`list_transactions` would have failed despite every test passing. The ledger now implements it (keyset paging),
+and an opt-in test checks real responses against the OpenAPI schemas so drift is caught next time:
+
+```bash
+python scripts/seed_ledger.py          # builds a demo user's data through the real API (idempotent, safe to re-run)
+export LEDGER_URL=http://localhost:8080 AGENT_ACCOUNT_ID=<printed by the seed>
+LEDGER_REAL=1 pytest -q tests/test_real_ledger.py   # contract check + read-only tools on real data
+python -m agent_gateway "How much did I pay Meena for dinner?"
+```
+
+```text
+user: How much did I pay Meena for dinner?
+[ 21.4s] model asks for tool: list_transactions({"direction": "sent", "limit": 5, "status": "posted"})
+agent: You paid Meena Iyer ₹800.00 for dinner on December 12, 2026.
+```
+
+Not yet on the real ledger: held/blocked transfers (its risk check approves everything until the risk service is
+connected on 23 Dec), action intents and token scopes (January; until then the confirmation gate is proven against
+the fixture ledger, which implements the contract's rules). The real ledger ignores the bearer token for now.
 
 ## How the agent loop works
 

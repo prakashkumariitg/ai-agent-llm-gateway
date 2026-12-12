@@ -39,8 +39,10 @@ class LedgerClient:
     def get_account(self, account_id: str) -> dict:
         return self._get(f"/v1/accounts/{account_id}")
 
-    def list_transfers(self, account_id: str, limit: int = 10, status: str | None = None) -> dict:
-        params: dict = {"account_id": account_id, "limit": limit}
+    def list_transfers(self, account_id: str | None, limit: int = 10, status: str | None = None) -> dict:
+        params: dict = {"limit": limit}
+        if account_id:
+            params["account_id"] = account_id
         if status:
             params["status"] = status
         return self._get("/v1/transfers", params)
