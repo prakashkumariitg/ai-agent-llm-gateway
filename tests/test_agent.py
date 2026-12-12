@@ -169,3 +169,13 @@ def test_ollama_client_sends_tools_and_parses_tool_calls():
     assert sent[0]["options"]["temperature"] == 0
     assert reply.content == ""
     assert reply.tool_calls == [ToolCall("get_balance", {"x": 1})]   # JSON-string arguments decoded
+
+
+def test_model_failure_stops_cleanly_instead_of_crashing():
+    class DownLLM:
+        def chat(self, messages, tools):
+            raise httpx.ReadTimeout("model server too slow")
+
+    result = agent(DownLLM()).run("balance?")
+    assert result.stopped_reason == "llm_unavailable"
+    assert "couldn't complete" in result.answer

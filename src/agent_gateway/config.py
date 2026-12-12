@@ -12,7 +12,8 @@ class Settings:
     model: str = "qwen3:4b"
     # Prism mock of the ledger contract today; the real ledger (http://localhost:8080) from Sun 20 Dec.
     ledger_url: str = "http://localhost:4010"
-    ledger_token: str = "dev-agent-token"
+    ledger_token: str = "dev-agent-token"           # the agent's credential: intents:create, never intents:confirm
+    human_token: str = "dev-human-token"            # the user's app credential, used OUTSIDE the AI to confirm
     # The signed-in user's account. It comes from authentication, never from the model.
     account_id: str = "acc_01JF8Q2Z7X3M9K4T6V5B1N0C2D"
 
@@ -24,5 +25,6 @@ class Settings:
             model=os.getenv("AGENT_MODEL", d.model),
             ledger_url=os.getenv("LEDGER_URL", d.ledger_url),
             ledger_token=os.getenv("LEDGER_TOKEN", d.ledger_token),
+            human_token=os.getenv("HUMAN_TOKEN", d.human_token),
             account_id=os.getenv("AGENT_ACCOUNT_ID", d.account_id),
         )

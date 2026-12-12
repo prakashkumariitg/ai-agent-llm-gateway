@@ -50,7 +50,7 @@ def test_list_transactions_returns_model_friendly_rows(tools):
 
 def test_list_transactions_filters_direction_and_status(tools):
     received = tools.run("list_transactions", {"direction": "received", "limit": 10})["transactions"]
-    assert {r["counterparty"] for r in received} == {"Brightpath Tutors", "Meena Iyer"}
+    assert {r["counterparty"] for r in received} == {"Brightpath Tutors", "Meena Iyer", "Ravi Kumar"}
     blocked = tools.run("list_transactions", {"status": "blocked"})["transactions"]
     assert [r["transfer_id"] for r in blocked] == [fx.BLOCKED]
 
@@ -91,7 +91,7 @@ def test_ledger_retries_temporary_failures_then_succeeds():
             return httpx.Response(503)
         return fx.handle(request)
 
-    ledger = LedgerClient("http://x", "t", transport=httpx.MockTransport(flaky), sleep=sleeps.append)
+    ledger = LedgerClient("http://x", fx.AGENT_TOKEN, transport=httpx.MockTransport(flaky), sleep=sleeps.append)
     assert ledger.get_balance(fx.ASHA)["available"] == 1_237_450
     assert len(calls) == 3
     assert sleeps == [0.2, 0.4]                      # exponential backoff
@@ -153,3 +153,20 @@ def test_grader_checks_tools_and_facts():
                  ledger_tools(fx.fixture_ledger(), fx.ASHA)).run(case.question)
     assert grade(case, good) == []
     assert grade(case, lazy) == ["did not call get_balance"]
+
+
+def test_post_retries_reuse_the_same_idempotency_key():
+    ledger_fx = fx.FixtureLedger()
+    keys = []
+
+    def flaky(request):
+        keys.append(request.headers["Idempotency-Key"])
+        if len(keys) == 1:
+            ledger_fx.handle(request)                      # the ledger DID create it...
+            raise httpx.ReadTimeout("response lost")       # ...but the response never arrived
+        return ledger_fx.handle(request)
+
+    client = LedgerClient("http://x", fx.AGENT_TOKEN, transport=httpx.MockTransport(flaky), sleep=lambda s: None)
+    intent = client.create_intent("create_dispute", {"transfer_id": fx.RENT, "reason": "duplicate"})
+    assert len(keys) == 2 and keys[0] == keys[1]
+    assert list(ledger_fx.intents) == [intent["id"]]       # one intent, not two

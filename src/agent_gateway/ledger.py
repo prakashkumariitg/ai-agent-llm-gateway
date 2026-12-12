@@ -1,12 +1,14 @@
 """HTTP client for the ledger API (contracts/ledger-openapi.yaml). Works against the Prism mock or the real ledger.
 
 Temporary failures (timeouts, connection errors, 502/503/504) are retried here with backoff, invisibly to the model.
-Only GETs are retried automatically: they are safe to repeat. (POSTs will rely on Idempotency-Keys.)
+GETs are always safe to retry. POSTs are retried only with an Idempotency-Key, reused on every attempt, so the
+ledger processes them at most once.
 """
 
 from __future__ import annotations
 
 import time
+import uuid
 from collections.abc import Callable
 
 import httpx
@@ -46,11 +48,38 @@ class LedgerClient:
     def get_transfer(self, transfer_id: str) -> dict:
         return self._get(f"/v1/transfers/{transfer_id}")
 
+    # ---- action intents: the agent may create, read and cancel; only a human token may confirm ----
+
+    def create_intent(self, intent_type: str, params: dict, idempotency_key: str | None = None) -> dict:
+        return self._request("POST", "/v1/action-intents", {"type": intent_type, "params": params},
+                             idempotency_key or str(uuid.uuid4()))
+
+    def get_intent(self, intent_id: str) -> dict:
+        return self._get(f"/v1/action-intents/{intent_id}")
+
+    def confirm_intent(self, intent_id: str, idempotency_key: str | None = None) -> dict:
+        """Needs the intents:confirm scope. The agent's token never has it; the ledger answers 403."""
+        return self._request("POST", f"/v1/action-intents/{intent_id}/confirm", None,
+                             idempotency_key or str(uuid.uuid4()))
+
+    def cancel_intent(self, intent_id: str, idempotency_key: str | None = None) -> dict:
+        return self._request("POST", f"/v1/action-intents/{intent_id}/cancel", None,
+                             idempotency_key or str(uuid.uuid4()))
+
+    def get_dispute(self, dispute_id: str) -> dict:
+        return self._get(f"/v1/disputes/{dispute_id}")
+
     def _get(self, path: str, params: dict | None = None) -> dict:
+        return self._request("GET", path, None, None, params)
+
+    def _request(self, method: str, path: str, body: dict | None, idempotency_key: str | None,
+                 params: dict | None = None) -> dict:
+        retryable = method == "GET" or idempotency_key is not None
+        headers = {"Idempotency-Key": idempotency_key} if idempotency_key else {}
         for attempt in range(self._retries + 1):
-            last = attempt == self._retries
+            last = attempt == self._retries or not retryable
             try:
-                response = self._http.get(path, params=params)
+                response = self._http.request(method, path, params=params, json=body, headers=headers)
             except httpx.TransportError as e:            # timeouts and connection failures
                 if last:
                     raise LedgerError(503, "ledger_unavailable", type(e).__name__) from e
