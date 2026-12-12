@@ -1,0 +1,28 @@
+"""Settings, overridable with environment variables."""
+
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class Settings:
+    ollama_url: str = "http://localhost:11434"
+    model: str = "qwen3:4b"
+    # Prism mock of the ledger contract today; the real ledger (http://localhost:8080) from Sun 20 Dec.
+    ledger_url: str = "http://localhost:4010"
+    ledger_token: str = "dev-agent-token"
+    # The signed-in user's account. It comes from authentication, never from the model.
+    account_id: str = "acc_01JF8Q2Z7X3M9K4T6V5B1N0C2D"
+
+    @classmethod
+    def from_env(cls) -> Settings:
+        d = cls()
+        return cls(
+            ollama_url=os.getenv("OLLAMA_URL", d.ollama_url),
+            model=os.getenv("AGENT_MODEL", d.model),
+            ledger_url=os.getenv("LEDGER_URL", d.ledger_url),
+            ledger_token=os.getenv("LEDGER_TOKEN", d.ledger_token),
+            account_id=os.getenv("AGENT_ACCOUNT_ID", d.account_id),
+        )

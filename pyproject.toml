@@ -7,7 +7,7 @@ name = "agent-gateway"
 version = "0.0.1"
 description = "AI support agent that safely acts on a payment ledger, behind a hand-written LLM gateway"
 requires-python = ">=3.11"
-dependencies = []
+dependencies = ["httpx>=0.27"]
 
 [project.optional-dependencies]
 dev = ["pytest>=8", "ruff>=0.6"]
