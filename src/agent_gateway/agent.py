@@ -14,7 +14,7 @@ from dataclasses import dataclass, field
 
 import httpx
 
-from agent_gateway.llm import ChatModel
+from agent_gateway.llm import ChatModel, Failure, LLMError, ProviderError
 from agent_gateway.tools import CORRECTABLE_ERRORS, ToolRegistry
 
 SYSTEM_PROMPT = """You are the support assistant of a payment app. You help the signed-in user with \
@@ -46,8 +46,9 @@ class Step:
 class AgentResult:
     answer: str
     stopped_reason: str  # "answered" | "max_steps" | "timeout" | "repeated_call" | "invalid_tool_calls"
-    #               | "llm_unavailable"
+    #               | "llm_unavailable" | "llm_request_rejected"
     steps: list[Step] = field(default_factory=list)
+    providers: list[str] = field(default_factory=list)   # which provider answered each model call, in order
 
 
 class Agent:
@@ -70,6 +71,7 @@ class Agent:
         messages = [{"role": "system", "content": self.system_prompt},
                     {"role": "user", "content": question}]
         steps: list[Step] = []
+        providers: list[str] = []
         started = self.clock()
         last_call: tuple[str, str] | None = None
         corrections = 0
@@ -81,7 +83,7 @@ class Agent:
         def stop(reason: str) -> AgentResult:
             answer = f"Sorry, I couldn't complete that request ({reason.replace('_', ' ')}). Please try again."
             record(Step("stopped", reason, answer))
-            return AgentResult(answer, reason, steps)
+            return AgentResult(answer, reason, steps, providers)
 
         for _ in range(self.max_steps):
             if self.clock() - started > self.time_limit_s:
@@ -89,9 +91,17 @@ class Agent:
 
             try:
                 reply = self.llm.chat(messages, self.tools.schemas())
-            except (httpx.HTTPError, ValueError) as e:     # model server down, too slow or garbled: stop cleanly
-                record(Step("error", "llm_unavailable", type(e).__name__))
+            except ProviderError as e:
+                if e.kind is Failure.BAD_REQUEST:         # our request is malformed: a bug, not an outage
+                    record(Step("error", "llm_request_rejected", str(e)))
+                    return stop("llm_request_rejected")
+                record(Step("error", "llm_unavailable", str(e)))
                 return stop("llm_unavailable")
+            except (LLMError, httpx.HTTPError, ValueError) as e:   # every provider down, too slow or garbled
+                record(Step("error", "llm_unavailable", str(e) or type(e).__name__))
+                return stop("llm_unavailable")
+            if reply.provider:
+                providers.append(reply.provider)
 
             if not reply.tool_calls:
                 # A small model sometimes *writes* a call ("get_balance()") instead of making one. Nudge it once.
@@ -106,7 +116,7 @@ class Agent:
                 # No tool requested: this is the final answer.
                 answer = reply.content or "Sorry, I don't have an answer to that."
                 record(Step("answer", "", answer))
-                return AgentResult(answer, "answered", steps)
+                return AgentResult(answer, "answered", steps, providers)
 
             # Small models do better one step at a time: run only the first call (like parallel_tool_calls=false).
             # The history records just that call, so dropped extra calls leave no confusing errors behind.

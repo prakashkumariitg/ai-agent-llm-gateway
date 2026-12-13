@@ -1,0 +1,35 @@
+# LLM gateway: providers are tried in this order (order is policy, so it lives here, not in code).
+# Values like ${NAME:-default} come from environment variables. Secrets are NEVER written here: only the name of
+# the variable that holds them.
+
+# 1. Local first: private (user data never leaves the machine), free, no rate limits. Slower, smaller model.
+[[providers]]
+name = "local"
+kind = "ollama"
+base_url = "${OLLAMA_URL:-http://localhost:11434}"
+model = "${AGENT_MODEL:-qwen3:4b}"
+connect_timeout_s = 2      # not running? find out in 2 s, not 120
+timeout_s = 120            # generation (and a cold model load) is slow but legitimate
+
+# 2. Cloud fallback, any OpenAI-compatible API. OPT-IN: only used when CLOUD_LLM_API_KEY is set, because it sends
+#    the conversation (the user's transactions) to a third party. Demo data only until there's a data-processing
+#    agreement and redaction. Example: CLOUD_LLM_URL=https://api.groq.com/openai/v1 CLOUD_LLM_MODEL=<a model>.
+[[providers]]
+name = "cloud"
+kind = "openai_compatible"
+base_url = "${CLOUD_LLM_URL:-https://api.groq.com/openai/v1}"
+model = "${CLOUD_LLM_MODEL:-llama-3.3-70b-versatile}"
+api_key_env = "CLOUD_LLM_API_KEY"
+enabled_if_env = "CLOUD_LLM_API_KEY"
+connect_timeout_s = 2
+timeout_s = 30
+
+[retry]
+attempts = 3               # per provider, including the first try; only 5xx and short 429s are retried
+base_s = 0.5               # backoff 0.5, 1, 2 ... seconds, times random jitter in [0.5, 1)
+cap_s = 4
+max_retry_after_s = 5      # 429 "retry after 45 s"? don't wait: fall back
+
+[breaker]
+failures = 3               # in a row, then skip the provider...
+open_for_s = 30            # ...for 30 s, then one trial call

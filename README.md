@@ -4,8 +4,8 @@ A customer-support agent that answers questions about payments and can raise dis
 [payment ledger](../2-payment-ledger-fraud-detection), but **cannot move money without a human's confirmation**.
 Requests go through a hand-written LLM gateway with provider fallback, rate limiting and cost tracking.
 
-> Status: **agent with 5 validated tools and a confirmation gate, running on the real ledger** (20 Dec 2026),
-> locally on Qwen3 4B via Ollama.
+> Status: **agent with 5 validated tools and a confirmation gate, running on the real ledger, behind an LLM
+> gateway with provider fallback** (24 Dec 2026), locally on Qwen3 4B via Ollama.
 
 ## Try it
 
@@ -151,6 +151,34 @@ Design choices:
 - Qwen3 4B writes its reasoning before `</think>` even with thinking off; the client strips it.
 - Temperature 0 for repeatable runs. Tests use a scripted fake model, so CI needs no GPU.
 
+## LLM gateway
+
+`src/agent_gateway/gateway.py` + adapters in `llm.py` (Ollama native) and `openai_compat.py` (any OpenAI-compatible
+API). The agent only sees one `chat(messages, tools)`; providers come from [`gateway.toml`](gateway.toml), tried in
+order:
+
+1. **local** (Ollama): private, free, no rate limits. Connect timeout 2 s (not running? know in 2 s), read 120 s.
+2. **cloud** (OpenAI-compatible): **opt-in**, only when `CLOUD_LLM_API_KEY` is set (plus `CLOUD_LLM_URL`,
+   `CLOUD_LLM_MODEL`), because it sends the conversation to a third party. Demo data only.
+
+Every failure gets a kind, and the kind decides what happens:
+
+| Failure | Retry same provider? | Next provider? | Counts against its breaker? |
+|---|---|---|---|
+| 5xx | yes, backoff 0.5 / 1 s × jitter | after the last retry | yes |
+| 429 | if `Retry-After` ≤ 5 s | otherwise at once | yes |
+| unreachable, timeout, 401/403/404, garbage reply | no | yes | yes |
+| other 4xx (our request is malformed) | no | **no**: raised as a bug (`llm_request_rejected`) | no |
+
+Per-provider circuit breaker: 3 failures in a row → skipped for 30 s → one trial call. Each reply records which
+provider answered (`AgentResult.providers`); the CLI prints it. The whole history is translated on every call, so
+a provider can die mid-conversation and the next one carries on.
+
+**Proved:** provider 1 killed during a run → every question still answered by provider 2 (log: `local failed
+(unreachable)`, then `circuit OPEN`, then `circuit_open` skips); provider 1 back → the trial closes the breaker.
+The OpenAI-format adapter passes the full eval suite (13/13) against Ollama's OpenAI-compatible `/v1` endpoint.
+ADR: [`0003`](docs/decisions/0003-llm-gateway-provider-fallback.md).
+
 ## Planned components
 
 | Component | What it does | Planned |
@@ -158,7 +186,7 @@ Design choices:
 | Agent loop | Hand-written LLM → tool call → result loop | ✅ 16 Dec |
 | Ledger tools | `get_balance`, `list_transactions`, `explain_transaction` ✅ 17 Dec; `create_dispute`, `get_intent_status` | ✅ 19 Dec |
 | Confirmation gate | Action intents; only the human's token can confirm (fixture ledger; real ledger in January) | ✅ 19 Dec |
-| Gateway | 2-provider fallback, retries, per-user token bucket, cost/latency logs | 24–26 Dec |
+| Gateway | 2-provider fallback, retries, breaker ✅ 24 Dec; per-user token bucket, cost/latency logs | 25–26 Dec |
 | Evals | 50 cases graded on final ledger state, run in CI (200 by Feb) | 28 Dec |
 | Semantic cache | pgvector (behind a `VectorIndex` interface) | January |
 
@@ -168,7 +196,8 @@ Design choices:
 python -m venv .venv && source .venv/Scripts/activate   # Windows Git Bash
 pip install -e ".[dev]"
 ruff check . && pytest -q
-AGENT_LIVE=1 pytest -q tests/test_live.py   # end-to-end with real Ollama + Prism
+AGENT_LIVE=1 pytest -q tests/test_live.py   # end-to-end with real Ollama + Prism, and the OpenAI adapter on /v1
+AGENT_GATEWAY_CONFIG=my-gateway.toml python -m agent_gateway.evals   # evals through any provider setup
 ```
 
 Shared services (Postgres + pgvector, Redis) come from [`../0-dev-platform`](../0-dev-platform).

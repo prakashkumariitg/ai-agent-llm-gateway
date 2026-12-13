@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 import time
 from collections.abc import Callable
@@ -12,8 +13,8 @@ from dataclasses import replace
 from agent_gateway import fixture_ledger as fx
 from agent_gateway.agent import Agent, Step
 from agent_gateway.config import Settings
+from agent_gateway.gateway import FallbackChat, load_gateway
 from agent_gateway.ledger import LedgerClient
-from agent_gateway.llm import OllamaChat
 from agent_gateway.tools import ledger_tools
 
 ClientFactory = Callable[[str], LedgerClient]       # token -> client
@@ -23,8 +24,15 @@ def real_ledger(settings: Settings) -> ClientFactory:
     return lambda token: LedgerClient(settings.ledger_url, token)
 
 
+def build_llm(settings: Settings) -> FallbackChat:
+    """The gateway from gateway.toml (AGENT_GATEWAY_CONFIG overrides the path); Settings' Ollama URL and model
+    fill the local provider, so existing OLLAMA_URL / AGENT_MODEL overrides keep working."""
+    env = {**os.environ, "OLLAMA_URL": settings.ollama_url, "AGENT_MODEL": settings.model}
+    return load_gateway(env=env)
+
+
 def build_agent(settings: Settings, clients: ClientFactory, on_step=None) -> Agent:
-    return Agent(OllamaChat(settings.ollama_url, settings.model),
+    return Agent(build_llm(settings),
                  ledger_tools(clients(settings.ledger_token), settings.account_id), on_step=on_step)
 
 
@@ -88,11 +96,12 @@ def main(argv: list[str] | None = None) -> None:
         elif step.kind == "stopped":
             print(f"{t} STOPPED: {step.name}")
 
-    print(f"model={settings.model}  ledger={settings.ledger_url}  account={settings.account_id}")
+    print(f"models={build_llm(settings).model}  ledger={settings.ledger_url}  account={settings.account_id}")
     print(f"user: {args.question}")
     result = build_agent(settings, clients, on_step=show).run(args.question)
     print(f"agent: {result.answer}")
-    print(f"({result.stopped_reason}, {time.monotonic() - started:.1f}s)")
+    answered_by = ", ".join(result.providers) or "-"
+    print(f"({result.stopped_reason}, {time.monotonic() - started:.1f}s, model calls answered by: {answered_by})")
     app_confirmation(settings, clients, result, args.confirm)
 
 

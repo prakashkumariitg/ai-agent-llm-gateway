@@ -7,6 +7,7 @@ Grading is on behaviour and facts, not exact wording: LLM answers vary, and many
 
 from __future__ import annotations
 
+import os
 import sys
 import time
 from dataclasses import dataclass, field
@@ -14,7 +15,8 @@ from dataclasses import dataclass, field
 from agent_gateway import fixture_ledger as fx
 from agent_gateway.agent import Agent, AgentResult
 from agent_gateway.config import Settings
-from agent_gateway.llm import ChatModel, OllamaChat
+from agent_gateway.gateway import load_gateway
+from agent_gateway.llm import ChatModel
 from agent_gateway.tools import ledger_tools
 
 
@@ -124,7 +126,8 @@ def main() -> None:
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
     settings = Settings.from_env()
-    outcomes = run_evals(OllamaChat(settings.ollama_url, settings.model))
+    llm = load_gateway(env={**os.environ, "OLLAMA_URL": settings.ollama_url, "AGENT_MODEL": settings.model})
+    outcomes = run_evals(llm)
     for i, o in enumerate(outcomes, 1):
         tools = " -> ".join(s.name for s in o.result.steps if s.kind == "tool_call") or "(none)"
         corrections = sum(1 for s in o.result.steps if s.kind == "correction"
@@ -136,7 +139,8 @@ def main() -> None:
         for f in o.failures:
             print(f"         ✗ {f}")
     passed = sum(o.passed for o in outcomes)
-    print(f"\n{passed}/{len(outcomes)} passed  (model={settings.model}, "
+    answered = sorted({p for o in outcomes for p in o.result.providers})
+    print(f"\n{passed}/{len(outcomes)} passed  (models={llm.model}, answered by {answered}, "
           f"total {sum(o.seconds for o in outcomes):.0f}s)")
 
 
