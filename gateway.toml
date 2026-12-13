@@ -30,6 +30,11 @@ base_s = 0.5               # backoff 0.5, 1, 2 ... seconds, times random jitter 
 cap_s = 4
 max_retry_after_s = 5      # 429 "retry after 45 s"? don't wait: fall back
 
+[rate_limit]               # per signed-in user, checked before any model call (token bucket in Redis)
+capacity = 5               # a burst of up to 5 questions...
+refill_per_minute = 10     # ...and at most 10 a minute in the long run
+redis_url = "${AGENT_REDIS_URL:-redis://localhost:6379/1}"   # Redis down? falls back to a per-process bucket
+
 [breaker]
 failures = 3               # in a row, then skip the provider...
 open_for_s = 30            # ...for 30 s, then one trial call

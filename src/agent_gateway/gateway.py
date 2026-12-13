@@ -176,10 +176,15 @@ def expand(value: object, env: dict[str, str]) -> object:
 DEFAULT_CONFIG = Path(__file__).resolve().parents[2] / "gateway.toml"
 
 
-def load_gateway(path: Path | str | None = None, env: dict[str, str] | None = None) -> FallbackChat:
+def read_config(path: Path | str | None = None, env: dict[str, str] | None = None) -> dict:
     env = dict(os.environ) if env is None else env
     path = Path(path or env.get("AGENT_GATEWAY_CONFIG") or DEFAULT_CONFIG)
-    config = tomllib.loads(path.read_text(encoding="utf-8"))
+    return tomllib.loads(path.read_text(encoding="utf-8"))
+
+
+def load_gateway(path: Path | str | None = None, env: dict[str, str] | None = None) -> FallbackChat:
+    env = dict(os.environ) if env is None else env
+    config = read_config(path, env)
     breaker_cfg = config.get("breaker", {})
     providers: list[Provider] = []
     for raw in config.get("providers", []):

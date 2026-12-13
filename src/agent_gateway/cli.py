@@ -13,8 +13,9 @@ from dataclasses import replace
 from agent_gateway import fixture_ledger as fx
 from agent_gateway.agent import Agent, Step
 from agent_gateway.config import Settings
-from agent_gateway.gateway import FallbackChat, load_gateway
+from agent_gateway.gateway import FallbackChat, load_gateway, read_config
 from agent_gateway.ledger import LedgerClient
+from agent_gateway.ratelimit import RateLimitedAgent, load_limiter
 from agent_gateway.tools import ledger_tools
 
 ClientFactory = Callable[[str], LedgerClient]       # token -> client
@@ -98,10 +99,16 @@ def main(argv: list[str] | None = None) -> None:
 
     print(f"models={build_llm(settings).model}  ledger={settings.ledger_url}  account={settings.account_id}")
     print(f"user: {args.question}")
-    result = build_agent(settings, clients, on_step=show).run(args.question)
+    limiter = load_limiter(read_config(env=dict(os.environ)), dict(os.environ))
+    # The signed-in account is the rate-limit key: it comes from authentication, never from the request.
+    agent = RateLimitedAgent(build_agent(settings, clients, on_step=show), limiter, settings.account_id)
+    result = agent.run(args.question)
     print(f"agent: {result.answer}")
     answered_by = ", ".join(result.providers) or "-"
     print(f"({result.stopped_reason}, {time.monotonic() - started:.1f}s, model calls answered by: {answered_by})")
+    d = agent.last_decision
+    print(f"(rate limit: {'allowed' if d.allowed else 'refused'}, {d.remaining:.2f} of {d.limit} tokens left"
+          + (", Redis down: local bucket used" if limiter.fail_open_count else "") + ")")
     app_confirmation(settings, clients, result, args.confirm)
 
 

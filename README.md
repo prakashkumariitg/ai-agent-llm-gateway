@@ -179,6 +179,24 @@ a provider can die mid-conversation and the next one carries on.
 The OpenAI-format adapter passes the full eval suite (13/13) against Ollama's OpenAI-compatible `/v1` endpoint.
 ADR: [`0003`](docs/decisions/0003-llm-gateway-provider-fallback.md).
 
+### Per-user rate limit (`ratelimit.py`)
+
+A **token bucket** per signed-in account, checked **before** the agent runs, so a refused request costs one
+Redis round trip, never a model call. Defaults in `gateway.toml`: bursts of up to **5** questions, **10 per
+minute** sustained. Refused → `rate_limited` with an exact wait, rounded up ("try again in 36 seconds").
+
+- **Atomic in Redis:** the refill-decide-write is one Lua script (`EVALSHA`). A test fires 50 threads at a
+  5-token bucket: exactly 5 pass. The same burst with a plain read → decide → write in Python lets **all 50**
+  through (the lost update), also a test.
+- **Lazy refill, no timers:** state is `{tokens, ts}`; idle keys expire after `capacity / rate` (a full bucket
+  equals a new one).
+- **Redis down → fail open** to a per-process bucket with the same arithmetic (still bounded), logged. It
+  protects capacity and cost, not money (contrast: the ledger's fraud check falls back to rules). One fast
+  attempt, retries explicitly off.
+- Keyed by the authenticated account, never by IP or a header the client controls.
+- The Lua script is checked against a Python reference on 500 random requests.
+ADR: [`0004`](docs/decisions/0004-per-user-token-bucket-rate-limit.md).
+
 ## Planned components
 
 | Component | What it does | Planned |
@@ -186,7 +204,7 @@ ADR: [`0003`](docs/decisions/0003-llm-gateway-provider-fallback.md).
 | Agent loop | Hand-written LLM → tool call → result loop | ✅ 16 Dec |
 | Ledger tools | `get_balance`, `list_transactions`, `explain_transaction` ✅ 17 Dec; `create_dispute`, `get_intent_status` | ✅ 19 Dec |
 | Confirmation gate | Action intents; only the human's token can confirm (fixture ledger; real ledger in January) | ✅ 19 Dec |
-| Gateway | 2-provider fallback, retries, breaker ✅ 24 Dec; per-user token bucket, cost/latency logs | 25–26 Dec |
+| Gateway | 2-provider fallback, retries, breaker ✅ 24 Dec; per-user token bucket ✅ 25 Dec; cost/latency logs | 26 Dec |
 | Evals | 50 cases graded on final ledger state, run in CI (200 by Feb) | 28 Dec |
 | Semantic cache | pgvector (behind a `VectorIndex` interface) | January |
 
@@ -195,7 +213,7 @@ ADR: [`0003`](docs/decisions/0003-llm-gateway-provider-fallback.md).
 ```bash
 python -m venv .venv && source .venv/Scripts/activate   # Windows Git Bash
 pip install -e ".[dev]"
-ruff check . && pytest -q
+ruff check . && pytest -q                   # rate-limit tests need Redis: docker compose up -d in 0-dev-platform
 AGENT_LIVE=1 pytest -q tests/test_live.py   # end-to-end with real Ollama + Prism, and the OpenAI adapter on /v1
 AGENT_GATEWAY_CONFIG=my-gateway.toml python -m agent_gateway.evals   # evals through any provider setup
 ```
