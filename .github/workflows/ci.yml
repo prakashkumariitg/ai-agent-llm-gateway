@@ -13,11 +13,21 @@ jobs:
         options: --health-cmd "redis-cli ping" --health-interval 2s --health-timeout 2s --health-retries 15
     env:
       REQUIRE_REDIS: "1"                                    # Redis tests must run in CI, never skip
+      REQUIRE_CONTRACT: "1"                                 # the eval's fixture ledger is checked against it
+      REQUIRE_RECORDING: "1"                                # the 50-case eval replays the committed recording
+      LEDGER_CONTRACT: ${{ github.workspace }}/platform/contracts/ledger-openapi.yaml
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/checkout@v4                           # the API contracts
+        with:
+          repository: prakashkumariitg/cv-dev-platform
+          path: platform
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
       - run: pip install -e ".[dev]"
       - run: ruff check .
       - run: pytest -q
+      - name: Eval (50 cases, replayed recording of a real model run)
+        if: always()
+        run: python -m agent_gateway.evals --replay evals/recording.json --summary "$GITHUB_STEP_SUMMARY"

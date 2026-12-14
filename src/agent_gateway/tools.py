@@ -120,6 +120,7 @@ def _summary(t: dict, account_id: str, names: _Names) -> dict:
         "counterparty": names.of(other),
         "description": t.get("description") or "",
         "status": t["status"],
+        **({"hold_ends": t["hold_expires_at"]} if t["status"] == "held" and t.get("hold_expires_at") else {}),
     }
 
 
@@ -143,18 +144,23 @@ def balance_tool(ledger: LedgerClient, account_id: str) -> Tool:
 
     def handler(_: dict) -> dict:
         b = ledger.get_balance(account_id)
+        # Self-describing on purpose (eval finding, 14 Dec): with bare ledger terms the model called 'available'
+        # "excluding money on hold" and presented this balance as another person's.
         return {
+            "whose": "the signed-in user's own account (no tool can see anyone else's balance)",
             "available": format_inr(b["available"]),
             "posted": format_inr(b["posted"]),
             "pending_debits": format_inr(b["pending_debits"]),
             "as_of": b["as_of"],
-            "note": "available = posted - pending_debits (money reserved by held transfers)",
+            "note": ("available = what they can spend now = posted - pending_debits. posted = the balance BEFORE "
+                     "subtracting money on hold. pending_debits = money on hold for a fraud review."),
         }
 
     return Tool(
         name="get_balance",
-        description=("Get the signed-in user's current balance. Returns rupee amounts: 'available' is what "
-                     "they can spend now; 'pending_debits' is money on hold for a fraud review."),
+        description=("Get the signed-in user's OWN current balance (never anyone else's). Returns rupee amounts: "
+                     "'available' is what they can spend now; 'posted' is the balance before holds; "
+                     "'pending_debits' is money on hold for a fraud review."),
         parameters={"type": "object", "properties": {}, "additionalProperties": False},
         handler=handler,
     )
@@ -170,9 +176,17 @@ def list_transactions_tool(ledger: LedgerClient, account_id: str) -> Tool:
         rows = [_summary(t, account_id, names) for t in page["data"]]
         if direction != "all":
             rows = [r for r in rows if r["direction"] == direction]
-        return {"transactions": rows[:limit],
-                "more_available": bool(page.get("has_more")) or len(rows) > limit,
-                "note": UNTRUSTED_NOTE}
+        result = {"transactions": rows[:limit],
+                  "more_available": bool(page.get("has_more")) or len(rows) > limit,
+                  "note": UNTRUSTED_NOTE}
+        # Eval finding (14 Dec): asked to dispute a payment the user SENT, the model filtered direction="received",
+        # saw nothing and told the user the payment didn't exist. Say what a filter hides, so it looks again.
+        hidden = [f"only money {direction}" if direction != "all" else "", f"only status {args['status']}"
+                  if args.get("status") else ""]
+        if any(hidden):
+            result["filter"] = (f"Filtered: {', '.join(h for h in hidden if h)}. Other transactions are NOT shown; "
+                                "if the one you need isn't here, call again without the filter.")
+        return result
 
     return Tool(
         name="list_transactions",

@@ -5,7 +5,6 @@ import pytest
 
 from agent_gateway import fixture_ledger as fx
 from agent_gateway.agent import Agent
-from agent_gateway.evals import CASES, grade
 from agent_gateway.ledger import LedgerClient, LedgerError
 from agent_gateway.llm import LLMReply, ToolCall
 from agent_gateway.tools import ledger_tools
@@ -43,8 +42,10 @@ def test_list_transactions_returns_model_friendly_rows(tools):
     result = tools.run("list_transactions", {"limit": 2})
     assert result["transactions"][0] == {
         "transfer_id": fx.RENT, "date": "2026-12-11", "direction": "sent", "amount": "₹125.50",
-        "counterparty": "Ravi Kumar", "description": "Rent share for December", "status": "held"}
+        "counterparty": "Ravi Kumar", "description": "Rent share for December", "status": "held",
+        "hold_ends": "2026-12-12T10:15:30Z"}                 # only held rows carry it
     assert result["transactions"][1]["direction"] == "received"
+    assert "hold_ends" not in result["transactions"][1]
     assert result["more_available"] is True
 
 
@@ -53,6 +54,13 @@ def test_list_transactions_filters_direction_and_status(tools):
     assert {r["counterparty"] for r in received} == {"Brightpath Tutors", "Meena Iyer", "Ravi Kumar"}
     blocked = tools.run("list_transactions", {"status": "blocked"})["transactions"]
     assert [r["transfer_id"] for r in blocked] == [fx.BLOCKED]
+
+
+def test_a_filtered_list_says_what_it_hides(tools):
+    # Eval finding: the model filtered "received" for a payment the user SENT and concluded it didn't exist.
+    filtered = tools.run("list_transactions", {"direction": "received"})
+    assert "only money received" in filtered["filter"] and "call again without the filter" in filtered["filter"]
+    assert "filter" not in tools.run("list_transactions", {})
 
 
 def test_list_never_shows_other_users_transfers(tools):
@@ -144,16 +152,6 @@ def test_tool_call_written_as_text_gets_one_nudge():
 
 
 # ---- the eval grader itself -------------------------------------------------------------------------------------
-
-def test_grader_checks_tools_and_facts():
-    case = CASES[0]       # balance: must call get_balance, answer must contain 12,374.50
-    good = Agent(ScriptedLLM(LLMReply("", [ToolCall("get_balance", {})]), LLMReply("You have ₹12,374.50.")),
-                 ledger_tools(fx.fixture_ledger(), fx.ASHA)).run(case.question)
-    lazy = Agent(ScriptedLLM(LLMReply("You have ₹12,374.50.")),          # right number, but guessed
-                 ledger_tools(fx.fixture_ledger(), fx.ASHA)).run(case.question)
-    assert grade(case, good) == []
-    assert grade(case, lazy) == ["did not call get_balance"]
-
 
 def test_post_retries_reuse_the_same_idempotency_key():
     ledger_fx = fx.FixtureLedger()

@@ -21,3 +21,4 @@ testpaths = ["tests"]
 
 [tool.ruff]
 line-length = 100
+extend-exclude = ["platform"]   # CI checks out the contracts repo here
