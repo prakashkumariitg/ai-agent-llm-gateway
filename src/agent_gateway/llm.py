@@ -11,6 +11,8 @@ from typing import Any, Protocol
 
 import httpx
 
+from agent_gateway.telemetry import instrument_http
+
 
 @dataclass(frozen=True)
 class ToolCall:
@@ -19,11 +21,24 @@ class ToolCall:
 
 
 @dataclass(frozen=True)
+class Usage:
+    """Token counts AS REPORTED BY THE PROVIDER (not our own estimate). None when it didn't say."""
+    input_tokens: int | None = None
+    output_tokens: int | None = None
+
+
+@dataclass(frozen=True)
 class LLMReply:
     content: str
     tool_calls: list[ToolCall] = field(default_factory=list)
     provider: str = ""      # which provider answered (set by the gateway): for debugging, audit and cost
     model: str = ""
+    usage: Usage = field(default_factory=Usage)
+    # set by the gateway for this model call: HTTP attempts incl. retries and failed providers, estimated cost
+    # in rupees (provider prices from gateway.toml), and wall time
+    attempts: int = 1
+    cost_inr: float = 0.0
+    latency_ms: float = 0.0
 
 
 class ChatModel(Protocol):
@@ -134,8 +149,9 @@ class OllamaChat:
                  transport: httpx.BaseTransport | None = None, name: str = "ollama") -> None:
         self.name = name
         self.model = model
-        self._http = httpx.Client(base_url=base_url, timeout=timeouts(connect_timeout_s, timeout_s),
-                                  transport=transport)
+        self._http = instrument_http(httpx.Client(base_url=base_url,
+                                                  timeout=timeouts(connect_timeout_s, timeout_s),
+                                                  transport=transport))
 
     def chat(self, messages: list[dict], tools: list[dict]) -> LLMReply:
         data = post_json(self._http, self.name, "/api/chat", {
@@ -151,6 +167,8 @@ class OllamaChat:
             calls = [ToolCall(name=raw.get("function", {}).get("name", ""),
                               arguments=parse_arguments(raw.get("function", {}).get("arguments", {})))
                      for raw in message.get("tool_calls") or []]
-            return LLMReply(content=strip_thinking(message.get("content") or ""), tool_calls=calls)
+            # Ollama reports prompt_eval_count (input) and eval_count (output); durations are in nanoseconds
+            usage = Usage(data.get("prompt_eval_count"), data.get("eval_count"))
+            return LLMReply(content=strip_thinking(message.get("content") or ""), tool_calls=calls, usage=usage)
         except (KeyError, TypeError, AttributeError) as e:
             raise ProviderError(self.name, Failure.BAD_RESPONSE, f"unexpected shape: {e!r}") from e

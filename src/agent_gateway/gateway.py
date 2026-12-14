@@ -22,8 +22,26 @@ from collections.abc import Callable
 from dataclasses import dataclass, replace
 from pathlib import Path
 
-from agent_gateway.llm import ChatModel, Failure, LLMError, LLMReply, OllamaChat, ProviderError
+from opentelemetry.trace import SpanKind, StatusCode
+
+from agent_gateway.llm import (
+    ChatModel,
+    Failure,
+    LLMError,
+    LLMReply,
+    OllamaChat,
+    ProviderError,
+    Usage,
+)
 from agent_gateway.openai_compat import OpenAICompatChat
+from agent_gateway.telemetry import (
+    GEN_AI_INPUT_TOKENS,
+    GEN_AI_OPERATION,
+    GEN_AI_OUTPUT_TOKENS,
+    GEN_AI_PROVIDER,
+    GEN_AI_REQUEST_MODEL,
+    TRACER,
+)
 
 log = logging.getLogger("agent_gateway.gateway")
 
@@ -97,6 +115,12 @@ class Provider:
     client: ChatModel
     model: str
     breaker: CircuitBreaker
+    price_in_inr_per_million: float = 0.0      # from gateway.toml; 0 for the local model (it costs GPU time)
+    price_out_inr_per_million: float = 0.0
+
+    def cost_inr(self, usage: Usage) -> float:
+        return ((usage.input_tokens or 0) * self.price_in_inr_per_million
+                + (usage.output_tokens or 0) * self.price_out_inr_per_million) / 1_000_000
 
 
 class FallbackChat:
@@ -116,13 +140,30 @@ class FallbackChat:
         return " → ".join(f"{p.name}:{p.model}" for p in self.providers)
 
     def chat(self, messages: list[dict], tools: list[dict]) -> LLMReply:
+        """One model call for the agent: a span 'llm.chat' with one child span per HTTP attempt (retries and
+        fallbacks included), so a trace shows what each call really cost."""
+        started = time.perf_counter()
+        attempts = [0]                             # per call, not on self: the gateway is shared between requests
+        with TRACER.start_as_current_span("llm.chat") as span:
+            try:
+                reply = self._chat(messages, tools, attempts)
+            except LLMError as e:
+                span.set_status(StatusCode.ERROR, type(e).__name__)
+                span.set_attribute("llm.attempts", attempts[0])
+                raise
+            span.set_attribute("llm.attempts", attempts[0])
+            span.set_attribute(GEN_AI_PROVIDER, reply.provider)
+            return replace(reply, attempts=attempts[0],
+                           latency_ms=(time.perf_counter() - started) * 1000)
+
+    def _chat(self, messages: list[dict], tools: list[dict], attempts: list[int]) -> LLMReply:
         failures: list[tuple[str, str]] = []
         for p in self.providers:
             if not p.breaker.allow():
                 failures.append((p.name, "circuit_open"))
                 continue
             try:
-                reply = self._call_with_retries(p, messages, tools)
+                reply = self._call_with_retries(p, messages, tools, attempts)
             except ProviderError as e:
                 if not e.kind.provider_at_fault:
                     p.breaker.on_ignored()
@@ -139,13 +180,14 @@ class FallbackChat:
             p.breaker.on_success()
             if failures:
                 log.warning("answered by fallback provider %s after %s", p.name, failures)
-            return replace(reply, provider=p.name, model=p.model)
+            return replace(reply, provider=p.name, model=p.model, cost_inr=p.cost_inr(reply.usage))
         raise AllProvidersFailed(failures)
 
-    def _call_with_retries(self, p: Provider, messages: list[dict], tools: list[dict]) -> LLMReply:
+    def _call_with_retries(self, p: Provider, messages: list[dict], tools: list[dict],
+                           attempts: list[int]) -> LLMReply:
         for attempt in range(self.retry.attempts):
             try:
-                return p.client.chat(messages, tools)
+                return self._attempt(p, attempt, messages, tools, attempts)
             except ProviderError as e:
                 last_try = attempt == self.retry.attempts - 1
                 if not e.kind.retryable or last_try:
@@ -158,6 +200,27 @@ class FallbackChat:
                 log.info("provider %s: %s, retry %d in %.2f s", p.name, e.kind.value, attempt + 1, wait)
                 self.sleep(wait)
         raise AssertionError("unreachable")        # the loop always returns or raises
+
+    def _attempt(self, p: Provider, attempt: int, messages: list[dict], tools: list[dict],
+                 attempts: list[int]) -> LLMReply:
+        """One HTTP attempt, as a GenAI client span. Only ids, counts and error kinds: never message content."""
+        attempts[0] += 1
+        with TRACER.start_as_current_span(f"chat {p.model}", kind=SpanKind.CLIENT) as span:
+            span.set_attribute(GEN_AI_OPERATION, "chat")
+            span.set_attribute(GEN_AI_PROVIDER, p.name)
+            span.set_attribute(GEN_AI_REQUEST_MODEL, p.model)
+            span.set_attribute("llm.attempt", attempt + 1)
+            try:
+                reply = p.client.chat(messages, tools)
+            except ProviderError as e:
+                span.set_attribute("error.type", e.kind.value)
+                span.set_status(StatusCode.ERROR, e.kind.value)
+                raise
+            if reply.usage.input_tokens is not None:
+                span.set_attribute(GEN_AI_INPUT_TOKENS, reply.usage.input_tokens)
+            if reply.usage.output_tokens is not None:
+                span.set_attribute(GEN_AI_OUTPUT_TOKENS, reply.usage.output_tokens)
+            return reply
 
 
 # ---------- configuration ----------
@@ -194,6 +257,8 @@ def load_gateway(path: Path | str | None = None, env: dict[str, str] | None = No
             continue
         common = {"name": p["name"], "model": p["model"], "timeout_s": float(p.get("timeout_s", 60)),
                   "connect_timeout_s": float(p.get("connect_timeout_s", 2))}
+        prices = {"price_in_inr_per_million": float(p.get("price_in_inr_per_million", 0)),
+                  "price_out_inr_per_million": float(p.get("price_out_inr_per_million", 0))}
         if p["kind"] == "ollama":
             client: ChatModel = OllamaChat(p["base_url"], **common)
         elif p["kind"] == "openai_compatible":
@@ -203,7 +268,7 @@ def load_gateway(path: Path | str | None = None, env: dict[str, str] | None = No
             raise ValueError(f"unknown provider kind {p['kind']!r}")
         providers.append(Provider(p["name"], client, p["model"],
                                   CircuitBreaker(int(breaker_cfg.get("failures", 3)),
-                                                 float(breaker_cfg.get("open_for_s", 30)))))
+                                                 float(breaker_cfg.get("open_for_s", 30))), **prices))
     retry = RetryPolicy(**{k: (int(v) if k == "attempts" else float(v))
                            for k, v in config.get("retry", {}).items()})
     return FallbackChat(providers, retry)

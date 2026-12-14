@@ -197,6 +197,29 @@ minute** sustained. Refused → `rate_limited` with an exact wait, rounded up ("
 - The Lua script is checked against a Python reference on 500 random requests.
 ADR: [`0004`](docs/decisions/0004-per-user-token-bucket-rate-limit.md).
 
+## Tracing and cost per request (`telemetry.py`)
+
+Every question is one **OpenTelemetry trace**: `agent.request` → `ratelimit.check`, `llm.chat` → one
+`chat {model}` span per HTTP attempt (GenAI conventions: provider, model, input/output tokens; failed attempts
+marked with `error.type`) and `tool {name}` → HTTP → **the ledger's own spans**, joined through the W3C
+`traceparent` header. Each request also writes one JSON log line:
+
+```json
+{"event": "agent.request", "trace_id": "ebfe3995...", "user": "u_717cd951ebfc", "outcome": "answered",
+ "latency_ms": 11345.7, "model_calls": 2, "attempts": 2, "providers": ["local", "local"],
+ "input_tokens": 1993, "output_tokens": 510, "cost_inr_est": 0.0, "llm_ms": 11307.1, "tool_calls": ["get_balance"]}
+```
+
+- Tokens come from the provider (Ollama `prompt_eval_count`/`eval_count`, OpenAI `usage`); cost = tokens ×
+  per-provider prices in `gateway.toml` (₹0 locally), summed over **every attempt**, retries included.
+- **Privacy:** no question, answer or tool result in any span or log line (a test checks); the user is a salted
+  hash (`AGENT_LOG_SALT`).
+- Export is opt-in: `TRACING_EXPORT=true` sends spans to Jaeger (`../0-dev-platform`, UI on :16686) through a
+  batch processor; the CLI flushes before exiting. Otherwise the OTel API is a no-op.
+- **Seen in a real trace:** model 11.3 s, ledger 9 ms; and 510 output tokens for a two-sentence answer: Qwen3
+  seems to generate hidden reasoning even with `think: false` (not yet investigated).
+ADR: [`0005`](docs/decisions/0005-tracing-and-cost-per-request.md).
+
 ## Planned components
 
 | Component | What it does | Planned |
@@ -204,7 +227,7 @@ ADR: [`0004`](docs/decisions/0004-per-user-token-bucket-rate-limit.md).
 | Agent loop | Hand-written LLM → tool call → result loop | ✅ 16 Dec |
 | Ledger tools | `get_balance`, `list_transactions`, `explain_transaction` ✅ 17 Dec; `create_dispute`, `get_intent_status` | ✅ 19 Dec |
 | Confirmation gate | Action intents; only the human's token can confirm (fixture ledger; real ledger in January) | ✅ 19 Dec |
-| Gateway | 2-provider fallback, retries, breaker ✅ 24 Dec; per-user token bucket ✅ 25 Dec; cost/latency logs | 26 Dec |
+| Gateway | 2-provider fallback, retries, breaker ✅ 24 Dec; per-user token bucket ✅ 25 Dec; tracing + cost/latency logs ✅ 26 Dec | ✅ |
 | Evals | 50 cases graded on final ledger state, run in CI (200 by Feb) | 28 Dec |
 | Semantic cache | pgvector (behind a `VectorIndex` interface) | January |
 

@@ -16,6 +16,7 @@ from agent_gateway.config import Settings
 from agent_gateway.gateway import FallbackChat, load_gateway, read_config
 from agent_gateway.ledger import LedgerClient
 from agent_gateway.ratelimit import RateLimitedAgent, load_limiter
+from agent_gateway.telemetry import run_observed, setup_tracing
 from agent_gateway.tools import ledger_tools
 
 ClientFactory = Callable[[str], LedgerClient]       # token -> client
@@ -82,6 +83,7 @@ def main(argv: list[str] | None = None) -> None:
                         help="how the payment-app step answers confirmation prompts (default: ask)")
     parser.add_argument("--fixture", action="store_true", help="use the built-in fixture ledger (no servers)")
     args = parser.parse_args(argv)
+    tracing = setup_tracing("agent-gateway")           # only if TRACING_EXPORT=true; otherwise a no-op
     settings = Settings.from_env()
     settings, clients = fixture_setup(settings) if args.fixture else (settings, real_ledger(settings))
     started = time.monotonic()
@@ -102,14 +104,17 @@ def main(argv: list[str] | None = None) -> None:
     limiter = load_limiter(read_config(env=dict(os.environ)), dict(os.environ))
     # The signed-in account is the rate-limit key: it comes from authentication, never from the request.
     agent = RateLimitedAgent(build_agent(settings, clients, on_step=show), limiter, settings.account_id)
-    result = agent.run(args.question)
+    result, record = run_observed(agent, args.question, settings.account_id)
     print(f"agent: {result.answer}")
     answered_by = ", ".join(result.providers) or "-"
     print(f"({result.stopped_reason}, {time.monotonic() - started:.1f}s, model calls answered by: {answered_by})")
     d = agent.last_decision
     print(f"(rate limit: {'allowed' if d.allowed else 'refused'}, {d.remaining:.2f} of {d.limit} tokens left"
           + (", Redis down: local bucket used" if limiter.fail_open_count else "") + ")")
+    print(f"request log: {json.dumps(record)}")
     app_confirmation(settings, clients, result, args.confirm)
+    if tracing is not None:
+        tracing.shutdown()      # flush queued spans: a short-lived CLI would otherwise exit before they're sent
 
 
 if __name__ == "__main__":

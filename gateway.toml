@@ -20,6 +20,10 @@ kind = "openai_compatible"
 base_url = "${CLOUD_LLM_URL:-https://api.groq.com/openai/v1}"
 model = "${CLOUD_LLM_MODEL:-llama-3.3-70b-versatile}"
 api_key_env = "CLOUD_LLM_API_KEY"
+# Prices for the cost estimate, in rupees per million tokens: copy from the provider's price page and note the
+# date, because they change. 0 until a real provider is chosen (free tiers bill nothing).
+price_in_inr_per_million = 0
+price_out_inr_per_million = 0
 enabled_if_env = "CLOUD_LLM_API_KEY"
 connect_timeout_s = 2
 timeout_s = 30

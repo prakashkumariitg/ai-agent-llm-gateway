@@ -20,11 +20,13 @@ from agent_gateway.llm import (
     LLMReply,
     ProviderError,
     ToolCall,
+    Usage,
     parse_arguments,
     post_json,
     strip_thinking,
     timeouts,
 )
+from agent_gateway.telemetry import instrument_http
 
 
 def to_openai_messages(messages: list[dict]) -> list[dict]:
@@ -60,8 +62,9 @@ class OpenAICompatChat:
         self.name = name
         self.model = model
         headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
-        self._http = httpx.Client(base_url=base_url.rstrip("/") + "/", headers=headers,
-                                  timeout=timeouts(connect_timeout_s, timeout_s), transport=transport)
+        self._http = instrument_http(httpx.Client(base_url=base_url.rstrip("/") + "/", headers=headers,
+                                                  timeout=timeouts(connect_timeout_s, timeout_s),
+                                                  transport=transport))
 
     def chat(self, messages: list[dict], tools: list[dict]) -> LLMReply:
         body: dict = {"model": self.model, "messages": to_openai_messages(messages), "temperature": 0,
@@ -73,6 +76,8 @@ class OpenAICompatChat:
             message = data["choices"][0]["message"]
             calls = [ToolCall(name=c["function"]["name"], arguments=parse_arguments(c["function"].get("arguments")))
                      for c in message.get("tool_calls") or []]
-            return LLMReply(content=strip_thinking(message.get("content") or ""), tool_calls=calls)
+            u = data.get("usage") or {}
+            usage = Usage(u.get("prompt_tokens"), u.get("completion_tokens"))
+            return LLMReply(content=strip_thinking(message.get("content") or ""), tool_calls=calls, usage=usage)
         except (KeyError, IndexError, TypeError) as e:
             raise ProviderError(self.name, Failure.BAD_RESPONSE, f"unexpected shape: {e!r}") from e

@@ -144,8 +144,13 @@ class RateLimitedAgent:
 
     def run(self, question: str):
         from agent_gateway.agent import AgentResult, Step
+        from agent_gateway.telemetry import TRACER
 
-        decision = self.limiter.acquire(self.user_id)
+        with TRACER.start_as_current_span("ratelimit.check") as span:
+            decision = self.limiter.acquire(self.user_id)
+            span.set_attribute("ratelimit.allowed", decision.allowed)
+            span.set_attribute("ratelimit.remaining", round(decision.remaining, 3))
+            span.set_attribute("ratelimit.local_fallback", self.limiter.fail_open_count > 0)
         self.last_decision = decision
         if not decision.allowed:
             wait = decision.retry_after_header

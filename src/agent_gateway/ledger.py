@@ -13,6 +13,8 @@ from collections.abc import Callable
 
 import httpx
 
+from agent_gateway.telemetry import instrument_http
+
 RETRYABLE_STATUS = {502, 503, 504}
 
 
@@ -28,8 +30,10 @@ class LedgerClient:
     def __init__(self, base_url: str, token: str, timeout_s: float = 5.0, retries: int = 2,
                  transport: httpx.BaseTransport | None = None,
                  sleep: Callable[[float], None] = time.sleep) -> None:
-        self._http = httpx.Client(base_url=base_url, timeout=timeout_s, transport=transport,
-                                  headers={"Authorization": f"Bearer {token}"})
+        # instrumented: each request gets a client span and carries traceparent, so the ledger's spans join
+        # the agent's trace
+        self._http = instrument_http(httpx.Client(base_url=base_url, timeout=timeout_s, transport=transport,
+                                                  headers={"Authorization": f"Bearer {token}"}))
         self._retries = retries
         self._sleep = sleep
 

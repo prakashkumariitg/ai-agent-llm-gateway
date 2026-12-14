@@ -13,8 +13,10 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 
 import httpx
+from opentelemetry.trace import StatusCode
 
 from agent_gateway.llm import ChatModel, Failure, LLMError, ProviderError
+from agent_gateway.telemetry import GEN_AI_TOOL_NAME, TRACER
 from agent_gateway.tools import CORRECTABLE_ERRORS, ToolRegistry
 
 SYSTEM_PROMPT = """You are the support assistant of a payment app. You help the signed-in user with \
@@ -49,6 +51,7 @@ class AgentResult:
     #               | "llm_unavailable" | "llm_request_rejected"
     steps: list[Step] = field(default_factory=list)
     providers: list[str] = field(default_factory=list)   # which provider answered each model call, in order
+    llm_calls: list[dict] = field(default_factory=list)  # per model call: provider, tokens, cost, attempts, ms
 
 
 class Agent:
@@ -72,6 +75,7 @@ class Agent:
                     {"role": "user", "content": question}]
         steps: list[Step] = []
         providers: list[str] = []
+        llm_calls: list[dict] = []
         started = self.clock()
         last_call: tuple[str, str] | None = None
         corrections = 0
@@ -83,7 +87,7 @@ class Agent:
         def stop(reason: str) -> AgentResult:
             answer = f"Sorry, I couldn't complete that request ({reason.replace('_', ' ')}). Please try again."
             record(Step("stopped", reason, answer))
-            return AgentResult(answer, reason, steps, providers)
+            return AgentResult(answer, reason, steps, providers, llm_calls)
 
         for _ in range(self.max_steps):
             if self.clock() - started > self.time_limit_s:
@@ -102,6 +106,9 @@ class Agent:
                 return stop("llm_unavailable")
             if reply.provider:
                 providers.append(reply.provider)
+            llm_calls.append({"provider": reply.provider or "unknown", "input_tokens": reply.usage.input_tokens,
+                              "output_tokens": reply.usage.output_tokens, "cost_inr": reply.cost_inr,
+                              "attempts": reply.attempts, "latency_ms": reply.latency_ms})
 
             if not reply.tool_calls:
                 # A small model sometimes *writes* a call ("get_balance()") instead of making one. Nudge it once.
@@ -116,7 +123,7 @@ class Agent:
                 # No tool requested: this is the final answer.
                 answer = reply.content or "Sorry, I don't have an answer to that."
                 record(Step("answer", "", answer))
-                return AgentResult(answer, "answered", steps, providers)
+                return AgentResult(answer, "answered", steps, providers, llm_calls)
 
             # Small models do better one step at a time: run only the first call (like parallel_tool_calls=false).
             # The history records just that call, so dropped extra calls leave no confusing errors behind.
@@ -140,7 +147,12 @@ class Agent:
                 last_call = signature
 
                 record(Step("tool_call", call.name, call.arguments))
-                result = self.tools.run(call.name, call.arguments)
+                with TRACER.start_as_current_span(f"tool {call.name}") as span:
+                    span.set_attribute(GEN_AI_TOOL_NAME, call.name)   # the name only: never args or results
+                    result = self.tools.run(call.name, call.arguments)
+                    if isinstance(result, dict) and result.get("error"):
+                        span.set_attribute("error.type", str(result["error"]))
+                        span.set_status(StatusCode.ERROR, str(result["error"]))
                 record(Step("tool_result", call.name, result))
                 messages.append({"role": "tool", "tool_name": call.name,
                                  "content": json.dumps(result, ensure_ascii=False)})
