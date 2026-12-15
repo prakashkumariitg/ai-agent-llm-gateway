@@ -60,9 +60,32 @@ user: How much did I pay Meena for dinner?
 agent: You paid Meena Iyer ₹800.00 for dinner on December 12, 2026.
 ```
 
-Not yet on the real ledger: held/blocked transfers (its risk check approves everything until the risk service is
-connected on 23 Dec), action intents and token scopes (January; until then the confirmation gate is proven against
-the fixture ledger, which implements the contract's rules). The real ledger ignores the bearer token for now.
+Since 15 Dec the real ledger also implements action intents, disputes, token scopes and ownership, so the
+confirmation gate below is enforced by the real service, not only by the fixture. The **end-to-end demo**
+(`scripts/demo.py`, or one command from a clean clone via `0-dev-platform/demo`) runs the whole story on real
+services and checks the outcome as state:
+
+```text
+Asha's ₹40,000.00 payment to QuickCoin Desk: held (decision by model, score 0.8317)
+agent calls create_dispute({"transfer_id": "trf_…", "reason": "not_recognized", …})
+=== The agent's token tries to confirm ===
+ledger answered 403 insufficient_scope: intents:confirm is required
+=== Payment app (outside the AI): the human confirms ===
+The assistant prepared a request: Open a dispute on your ₹40,000 transfer to QuickCoin Desk on 15 Dec (reason: not
+recognised). This payment is on hold: confirming cancels it and releases the reserved ₹40,000.
+  OK   held payment is now voided
+  OK   reserved money released (₹59,550.00 available again)
+  OK   books consistent (all ledger invariants)
+```
+
+Two things the demo found:
+- **A false "try again".** On this laptop one run hit the agent's 60 s limit right after it had prepared the
+  request, and the user was told "Sorry, I couldn't complete that request. Please try again", which was false and
+  invites a duplicate. Now, when the loop stops after preparing a request, the reply is built from the ledger's
+  summary: "I prepared this request, and it needs your confirmation in the app…" (tested).
+- **A garbled reason (not fixed).** In both runs, qwen3:4b paraphrased "about 89 times this account's usual
+  payment" as "matches the usual payment pattern". The ledger's summary and the checks are unaffected, but the
+  explanation is wrong. That's a case for the eval set.
 
 ## How the agent loop works
 

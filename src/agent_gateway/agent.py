@@ -89,7 +89,18 @@ class Agent:
             self.on_step(step)
 
         def stop(reason: str) -> AgentResult:
-            answer = f"Sorry, I couldn't complete that request ({reason.replace('_', ' ')}). Please try again."
+            # If a request was already prepared, "try again" would be false and would invite a duplicate. Say what
+            # IS true, in the ledger's own words (not the model's): it exists and waits for the user's confirmation.
+            prepared = [s.data["summary_shown_to_user"] for s in steps
+                        if s.kind == "tool_result" and isinstance(s.data, dict)
+                        and s.data.get("status") == "awaiting_confirmation" and "summary_shown_to_user" in s.data]
+            if prepared:
+                answer = ("I prepared this request, and it needs your confirmation in the app before anything "
+                          "happens: " + " ".join(prepared) + f" (I couldn't finish my reply: "
+                          f"{reason.replace('_', ' ')}.)")
+            else:
+                answer = (f"Sorry, I couldn't complete that request ({reason.replace('_', ' ')}). "
+                          "Please try again.")
             record(Step("stopped", reason, answer))
             return AgentResult(answer, reason, steps, providers, llm_calls)
 

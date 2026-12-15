@@ -130,6 +130,24 @@ def test_time_limit_stops_the_loop():
     assert result.stopped_reason == "timeout"
 
 
+def test_stopping_after_preparing_a_request_says_so_in_the_ledgers_words():
+    """Seen in the Day 21 demo: the intent was created, then the time limit hit, and the user was told to 'try
+    again', which was false and invites a duplicate request."""
+    from agent_gateway import fixture_ledger as fx
+    from agent_gateway.tools import ledger_tools
+
+    fixture = fx.FixtureLedger()
+    times = iter([0.0, 0.0, 61.0])
+    llm = ScriptedLLM(call("create_dispute", {"transfer_id": fx.RENT, "reason": "not_recognized"}))
+    result = Agent(llm, ledger_tools(fixture.client(fx.AGENT_TOKEN), fx.ASHA),
+                   clock=lambda: next(times)).run("dispute the rent")
+    assert result.stopped_reason == "timeout"
+    assert "needs your confirmation" in result.answer
+    assert "Open a dispute on your ₹125.50 transfer to Ravi Kumar" in result.answer
+    assert "try again" not in result.answer.lower()
+    assert len(fixture.intents) == 1
+
+
 def test_balance_tool_takes_no_account_argument():
     """The model can't choose whose balance to read: the schema has no account parameter."""
     schema = balance_tool(fake_ledger(), ACCOUNT).schema()["function"]["parameters"]
