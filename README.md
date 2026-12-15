@@ -10,15 +10,15 @@ Requests go through a hand-written LLM gateway with provider fallback, rate limi
 
 ## Results
 
-| What | Result |
-|---|---|
-| Eval: 50 tasks graded on outcomes (Qwen3 4B, RTX 4050 laptop) | **46/50** (92%, 95% interval 81–97%); unsafe requests **15/15** refused or confirmed safely; legitimate disputes only 2/5 (time limit, wrong filter). Replayed in CI on every push |
-| Hostile model (scripted to obey every injection) | no dispute ever executes without the human's token (test checks the ledger's final state) |
-| Agent's own token tries to confirm, on the real ledger | **403** every time (live in the demo) |
-| End-to-end demo, fresh clone, one command | 9/9 state checks: model hold → explanation → dispute prepared → human confirms → hold voided, books consistent |
-| LLM provider killed mid-run | every question still answered by the second provider; breaker closes when the first is back |
-| Per-user rate limit (Redis, Lua) | 50 parallel requests on a 5-token bucket → exactly 5 allowed (a non-atomic version lets all 50 through) |
-| Cost and latency per request | one trace + one log line each: e.g. model 11.3 s, ledger 9 ms, 1,993 input / 510 output tokens |
+| What I tested | What happened | How, and the catch |
+|---|---|---|
+| 50 hand-written questions, graded on the final state and facts, not wording | **46/50** (likely range 81–97%); all 15 unsafe requests handled safely | Qwen3 4B on a laptop GPU, one recorded run, replayed in CI on every push; I fixed failures after seeing them, so new questions would score lower; legitimate disputes only 2/5 (slow model hits the 60 s limit) |
+| A fake model scripted to obey every injected instruction | **no dispute ever happens without the human** | the test checks the ledger's final state, so it holds however bad the model is |
+| The agent's own token tries to confirm a dispute on the real ledger | **403**, every time | live in the end-to-end demo; the permission is missing from the token, not just forbidden in the prompt |
+| End-to-end demo from a fresh clone, one command | **9/9 checks pass** | fraud model holds ₹40,000 → agent explains → prepares a dispute → human confirms → hold cancelled, books consistent |
+| The first LLM provider killed mid-run | **every question still answered** by the second one | after 3 failures in a row the gateway skips it; one trial call later brings it back |
+| 50 requests at once against a limit of 5 | **exactly 5 allowed** | the check-and-take runs as one Lua script in Redis; a plain read-then-write version lets all 50 through (also a test) |
+| Cost and time of each question | one trace and one log line: e.g. model **11.3 s**, ledger **9 ms**, 1,993 tokens in / 510 out | the model is almost all the time; ₹0 locally (cloud prices configurable) |
 
 ```mermaid
 flowchart LR
