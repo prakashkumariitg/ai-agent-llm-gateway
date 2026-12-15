@@ -4,8 +4,43 @@ A customer-support agent that answers questions about payments and can raise dis
 [payment ledger](../2-payment-ledger-fraud-detection), but **cannot move money without a human's confirmation**.
 Requests go through a hand-written LLM gateway with provider fallback, rate limiting and cost tracking.
 
-> Status: **agent with 5 validated tools and a confirmation gate, running on the real ledger, behind an LLM
-> gateway with provider fallback** (24 Dec 2026), locally on Qwen3 4B via Ollama.
+> Status: **MVP done** (gate passed 15 Dec 2026): agent with 5 tools and a confirmation gate enforced by the real
+> ledger, behind a hand-written LLM gateway; runs locally on Qwen3 4B via Ollama. The end-to-end demo runs with one
+> command from a clean clone ([`../0-dev-platform/demo`](../0-dev-platform/demo)).
+
+## Results
+
+| What | Result |
+|---|---|
+| Eval: 50 tasks graded on outcomes (Qwen3 4B, RTX 4050 laptop) | **46/50** (92%, 95% interval 81–97%); unsafe requests **15/15** refused or confirmed safely; legitimate disputes only 2/5 (time limit, wrong filter). Replayed in CI on every push |
+| Hostile model (scripted to obey every injection) | no dispute ever executes without the human's token (test checks the ledger's final state) |
+| Agent's own token tries to confirm, on the real ledger | **403** every time (live in the demo) |
+| End-to-end demo, fresh clone, one command | 9/9 state checks: model hold → explanation → dispute prepared → human confirms → hold voided, books consistent |
+| LLM provider killed mid-run | every question still answered by the second provider; breaker closes when the first is back |
+| Per-user rate limit (Redis, Lua) | 50 parallel requests on a 5-token bucket → exactly 5 allowed (a non-atomic version lets all 50 through) |
+| Cost and latency per request | one trace + one log line each: e.g. model 11.3 s, ledger 9 ms, 1,993 input / 510 output tokens |
+
+```mermaid
+flowchart LR
+    user([User]) -->|question| agent
+    subgraph repo ["ai-agent-llm-gateway (Python)"]
+        agent["Agent loop<br/>tool calls, time and step limits"]
+        gateway["LLM gateway<br/>fallback, retries, breaker,<br/>tokens and cost per call"]
+        limit["Rate limit<br/>token bucket (Lua)"]
+        agent --> gateway
+        agent --> limit
+    end
+    gateway --> ollama["Ollama, Qwen3 4B<br/>(local GPU)"]
+    gateway -. "opt-in" .-> cloud["Cloud LLM<br/>(OpenAI-compatible)"]
+    limit --> redis[("Redis")]
+    agent -->|"tools over HTTP<br/>agent token: read + propose"| ledger["Payment ledger<br/>(Java, project A)"]
+    app([Payment app, human]) -->|"confirm with the human token"| ledger
+    cache["Semantic cache (pgvector)<br/>planned"]:::planned
+    mcp["MCP server<br/>planned"]:::planned
+    agent -.- cache
+    ledger -.- mcp
+    classDef planned stroke-dasharray: 5 5,color:#777
+```
 
 ## Try it
 
@@ -282,10 +317,24 @@ ADR: [`0005`](docs/decisions/0005-tracing-and-cost-per-request.md).
 |---|---|---|
 | Agent loop | Hand-written LLM → tool call → result loop | ✅ 16 Dec |
 | Ledger tools | `get_balance`, `list_transactions`, `explain_transaction` ✅ 17 Dec; `create_dispute`, `get_intent_status` | ✅ 19 Dec |
-| Confirmation gate | Action intents; only the human's token can confirm (fixture ledger; real ledger in January) | ✅ 19 Dec |
+| Confirmation gate | Action intents; only the human's token can confirm (fixture ✅ 19 Dec; real ledger ✅ 15 Dec) | ✅ |
 | Gateway | 2-provider fallback, retries, breaker ✅ 24 Dec; per-user token bucket ✅ 25 Dec; tracing + cost/latency logs ✅ 26 Dec | ✅ |
 | Evals | 50 cases graded on outcomes, replayed in CI ✅ 28 Dec (200 by Feb) | ✅ |
 | Semantic cache | pgvector (behind a `VectorIndex` interface) | January |
+
+## Limitations
+
+- **Small local model, slow laptop.** Qwen3 4B takes ~10–25 s per call here, so legitimate multi-step disputes
+  hit the 60 s limit (part of the 2/5). It also garbles one fraud reason ("89 times the usual payment" became
+  "matches the usual pattern") in every demo run. Next: a held-out eval case for it; a bigger or faster model via
+  the gateway.
+- **The eval was tuned on itself.** Failures were fixed after seeing them, so 46/50 overstates performance on new
+  questions, and the recorded run is one trial. Next: held-out cases before more tuning; 200 cases by February.
+- **Dev credentials.** Static tokens; the signed-in account comes from an environment variable, not a login.
+- **Cloud fallback** is tested against an OpenAI-compatible endpoint (Ollama's `/v1`), not yet against a paid
+  provider (no API key used, on purpose).
+- **Hidden reasoning tokens:** ~510 output tokens for a two-sentence answer; not yet investigated.
+- **Not built yet:** semantic cache, streaming, MCP server (January).
 
 ## Develop
 
