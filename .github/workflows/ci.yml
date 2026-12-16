@@ -28,6 +28,8 @@ jobs:
       - run: pip install -e ".[dev]"
       - run: ruff check .
       - run: pytest -q
+      - name: Demo image builds (the end-to-end demo builds it)
+        run: docker build -q -t agent-gateway:ci .
       - name: Eval (50 cases, replayed recording of a real model run)
         if: always()
         run: python -m agent_gateway.evals --replay evals/recording.json --summary "$GITHUB_STEP_SUMMARY"

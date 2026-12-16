@@ -10,7 +10,7 @@ from dataclasses import dataclass
 class Settings:
     ollama_url: str = "http://localhost:11434"
     model: str = "qwen3:4b"
-    # Prism mock of the ledger contract today; the real ledger (http://localhost:8080) from Sun 20 Dec.
+    # Default: the Prism mock of the contract (0-dev-platform). The real ledger: LEDGER_URL=http://localhost:8080.
     ledger_url: str = "http://localhost:4010"
     ledger_token: str = "dev-agent-token"           # the agent's credential: intents:create, never intents:confirm
     human_token: str = "dev-human-token"            # the user's app credential, used OUTSIDE the AI to confirm

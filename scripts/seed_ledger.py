@@ -3,7 +3,8 @@
 Safe to re-run: every request uses a fixed Idempotency-Key, so a second run replays the first run's responses
 instead of creating duplicates. Prints the env vars that point the agent at the seeded account.
 
-Until the risk service is connected (23 Dec) the ledger approves everything, so all transfers here are posted.
+The ledger scores every transfer with the fraud model, so a seed transfer may be held; the seed then releases it
+as the fraud reviewer, and says so. (For a hold that stays held, see scripts/demo.py.)
 """
 
 from __future__ import annotations
