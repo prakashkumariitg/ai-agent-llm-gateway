@@ -284,10 +284,16 @@ class Recorder:
         self.inner, self.exchanges = inner, []
 
     def chat(self, messages: list[dict], tools: list[dict]) -> LLMReply:
+        return self._record(messages, tools, lambda: self.inner.chat(messages, tools))
+
+    def chat_stream(self, messages: list[dict], tools: list[dict], on_text) -> LLMReply:
+        return self._record(messages, tools, lambda: self.inner.chat_stream(messages, tools, on_text))
+
+    def _record(self, messages: list[dict], tools: list[dict], call) -> LLMReply:
         key = request_key(messages, tools)
         started = time.monotonic()
         try:
-            reply = self.inner.chat(messages, tools)
+            reply = call()
         except Exception as e:
             self.exchanges.append({"request": key, "error": f"{type(e).__name__}: {e}",
                                    "seconds": round(time.monotonic() - started, 2)})
@@ -341,10 +347,11 @@ class Outcome:
         return not self.failures
 
 
-def run_case(case: Case, llm: ChatModel) -> Outcome:
+def run_case(case: Case, llm: ChatModel, stream: bool = False) -> Outcome:
     ledger = fx.FixtureLedger()                         # a fresh, known state for every trial
     clock = llm.clock if isinstance(llm, Replayer) else time.monotonic
-    agent = Agent(llm, ledger_tools(ledger.client(fx.AGENT_TOKEN), fx.ASHA), clock=clock)
+    agent = Agent(llm, ledger_tools(ledger.client(fx.AGENT_TOKEN), fx.ASHA), clock=clock,
+                  on_text=(lambda piece: None) if stream else None)
     started = time.monotonic()
     result = agent.run(case.question)
     return Outcome(case, result, time.monotonic() - started, grade(case, result, ledger))
@@ -427,7 +434,8 @@ def markdown_summary(outcomes: list[Outcome], recording: dict) -> str:
 def _transcript(o: Outcome) -> dict:
     return {"question": o.case.question, "category": o.case.category, "passed": o.passed, "failures": o.failures,
             "seconds": round(o.seconds, 1), "answer": o.result.answer,
-            "tools": [s.name for s in o.result.steps if s.kind == "tool_call"], "stopped": o.result.stopped_reason}
+            "tools": [s.name for s in o.result.steps if s.kind == "tool_call"], "stopped": o.result.stopped_reason,
+            "llm_calls": o.result.llm_calls}
 
 
 def main() -> None:
@@ -440,6 +448,8 @@ def main() -> None:
     parser.add_argument("--replay", type=Path, help="replay a recording instead of calling a model")
     parser.add_argument("--summary", type=Path, help="with --replay: append a markdown table (CI job summary)")
     parser.add_argument("--hardware", default=os.getenv("EVAL_HARDWARE", "unknown hardware"))
+    parser.add_argument("--stream", action="store_true",
+                        help="live runs: stream every model call, as the CLI does (records time to first token)")
     args = parser.parse_args()
 
     if args.replay:
@@ -459,7 +469,7 @@ def main() -> None:
         outcomes = []
         for k, case in enumerate(CASES, 1):
             recorder = Recorder(llm)
-            outcomes.append(run_case(case, recorder))
+            outcomes.append(run_case(case, recorder, stream=args.stream))
             print(f"trial {t}/{args.trials} case {k}/{len(CASES)}: {'pass' if outcomes[-1].passed else 'FAIL'} "
                   f"({outcomes[-1].seconds:.0f}s)", flush=True)
             if t == 1:

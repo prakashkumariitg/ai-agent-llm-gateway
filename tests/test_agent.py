@@ -183,7 +183,8 @@ def test_ollama_client_sends_tools_and_parses_tool_calls():
     reply = OllamaChat("http://ollama", "qwen3:4b", transport=httpx.MockTransport(handle)).chat(
         [{"role": "user", "content": "hi"}], [{"type": "function", "function": {"name": "get_balance"}}])
 
-    assert sent[0]["think"] is False and sent[0]["stream"] is False
+    # think=True only makes Ollama return the (always-on) reasoning separately; we never read it
+    assert sent[0]["think"] is True and sent[0]["stream"] is False
     assert sent[0]["options"]["temperature"] == 0
     assert reply.content == ""
     assert reply.tool_calls == [ToolCall("get_balance", {"x": 1})]   # JSON-string arguments decoded

@@ -10,6 +10,10 @@ base_url = "${OLLAMA_URL:-http://localhost:11434}"
 model = "${AGENT_MODEL:-qwen3:4b}"
 connect_timeout_s = 2      # not running? find out in 2 s, not 120
 timeout_s = 120            # generation (and a cold model load) is slow but legitimate
+# Streaming has two waits: the first chunk (cold load measured at 13.6 s on this laptop, 16 Dec) and the gaps
+# between chunks (~20 ms while generating). A long gap mid-stream means it is dead.
+first_chunk_timeout_s = 60
+stall_timeout_s = 10
 
 # 2. Cloud fallback, any OpenAI-compatible API. OPT-IN: only used when CLOUD_LLM_API_KEY is set, because it sends
 #    the conversation (the user's transactions) to a third party. Demo data only until there's a data-processing
@@ -27,6 +31,8 @@ price_out_inr_per_million = 0
 enabled_if_env = "CLOUD_LLM_API_KEY"
 connect_timeout_s = 2
 timeout_s = 30
+first_chunk_timeout_s = 20
+stall_timeout_s = 10
 
 [retry]
 attempts = 3               # per provider, including the first try; only 5xx and short 429s are retried

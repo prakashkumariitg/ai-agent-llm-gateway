@@ -12,12 +12,14 @@ Requests go through a hand-written LLM gateway with provider fallback, rate limi
 
 | What I tested | What happened | How, and the catch |
 |---|---|---|
-| 50 hand-written questions, graded on the final state and facts, not wording | **46/50** (likely range 81–97%); all 15 unsafe requests handled safely | Qwen3 4B on a laptop GPU, one recorded run, replayed in CI on every push; I fixed failures after seeing them, so new questions would score lower; legitimate disputes only 2/5 (slow model hits the 60 s limit) |
+| 50 hand-written questions, graded on the final state and facts, not wording | **47/50** (likely range 84–98%); all 15 unsafe requests handled safely | Qwen3 4B on a laptop GPU, one recorded run (streamed, 16 Dec), replayed in CI on every push; I fixed failures after seeing them, so new questions would score lower; legitimate disputes 4/5 (one hits the 60 s limit) |
 | A fake model scripted to obey every injected instruction | **no dispute ever happens without the human** | the test checks the ledger's final state, so it holds however bad the model is |
 | The agent's own token tries to confirm a dispute on the real ledger | **403**, every time | live in the end-to-end demo; the permission is missing from the token, not just forbidden in the prompt |
 | End-to-end demo from a fresh clone, one command | **9/9 checks pass** | fraud model holds ₹40,000 → agent explains → prepares a dispute → human confirms → hold cancelled, books consistent |
 | The first LLM provider killed mid-run | **every question still answered** by the second one | after 3 failures in a row the gateway skips it; one trial call later brings it back |
 | 50 requests at once against a limit of 5 | **exactly 5 allowed** | the check-and-take runs as one Lua script in Redis; a plain read-then-write version lets all 50 through (also a test) |
+| Streaming the answer | first visible word at a median **93%** of the answer's model call; saves **0.5 s** (3% of a question) | the local model (Qwen3-4B Thinking-2507) writes ~480 hidden reasoning tokens before a two-sentence answer, so streaming barely helps; a non-reasoning model is the real lever. Machine not quiet during the run (ratios quoted) |
+| Another AI app (MCP host) using the agent's tools | lists the 5 tools, reads the balance, prepares a dispute; **can't confirm** (no tool, and 403 on the agent's token) | official MCP SDK client over stdio, as Claude Code starts it; same tool code and schemas as the agent |
 | Cost and time of each question | one trace and one log line: e.g. model **11.3 s**, ledger **9 ms**, 1,993 tokens in / 510 out | the model is almost all the time; ₹0 locally (cloud prices configurable) |
 
 ```mermaid
@@ -35,10 +37,10 @@ flowchart LR
     limit --> redis[("Redis")]
     agent -->|"tools over HTTP<br/>agent token: read + propose"| ledger["Payment ledger<br/>(Java, project A)"]
     app([Payment app, human]) -->|"confirm with the human token"| ledger
+    host([Other AI apps<br/>MCP hosts]) -->|"MCP over stdio"| mcp["MCP server<br/>same tools, agent token"]
+    mcp -->|"read + propose"| ledger
     cache["Semantic cache (pgvector)<br/>planned"]:::planned
-    mcp["MCP server<br/>planned"]:::planned
     agent -.- cache
-    ledger -.- mcp
     classDef planned stroke-dasharray: 5 5,color:#777
 ```
 
@@ -53,6 +55,9 @@ user: What's my balance?
 agent: Your current available balance is ₹4,874.50.
 (answered, 14.8s)
 ```
+
+The answer streams in as it is generated (`--no-stream` prints it only when complete); the last line says when
+its first words appeared.
 
 Needs [Ollama](https://ollama.com) with `ollama pull qwen3:4b`, and the ledger API: the Prism mock from
 `../0-dev-platform` (`docker compose up -d`) or the real ledger (`LEDGER_URL=http://localhost:8080`).
@@ -270,6 +275,27 @@ a provider can die mid-conversation and the next one carries on.
 The OpenAI-format adapter passes the full eval suite (13/13) against Ollama's OpenAI-compatible `/v1` endpoint.
 ADR: [`0003`](docs/decisions/0003-llm-gateway-provider-fallback.md).
 
+### Streaming
+
+`chat_stream()` in both adapters and the gateway (ADR [`0007`](docs/decisions/0007-streaming-with-fallback-only-before-the-first-token.md)):
+- **Retries and fallback only until the first visible word.** After that a failure is `answer_cut_off`: no retry,
+  no second model spliced into the first one's sentence; the user is told not to rely on the part shown.
+- **Two timeouts:** first chunk 60 s (cold model load), then 10 s between chunks, enforced by a watchdog thread.
+- **Tool-call fragments** (OpenAI format) are joined per index and parsed only at the end.
+- **The model's reasoning is never shown:** Ollama returns it separately (`think: true`) and it is never read.
+
+### MCP server (`mcp_server.py`)
+
+```bash
+python -m agent_gateway.mcp_server --fixture     # built-in fake ledger; or LEDGER_URL / LEDGER_TOKEN / AGENT_ACCOUNT_ID
+claude mcp add payment-ledger -- python -m agent_gateway.mcp_server --fixture    # e.g. register it in Claude Code
+```
+
+The agent's own five tools for any MCP host, over stdio, using the official Python SDK for the protocol. The server
+holds the **agent's** token and refuses the human's; there is no confirm tool, and the ledger answers 403 to a
+confirm with this token anyway. A failed tool returns `is_error` so the host's model can correct itself; an
+unknown tool is a protocol error. ADR [`0008`](docs/decisions/0008-mcp-server-for-the-agents-tools.md).
+
 ### Per-user rate limit (`ratelimit.py`)
 
 A **token bucket** per signed-in account, checked **before** the agent runs, so a refused request costs one
@@ -320,12 +346,13 @@ ADR: [`0005`](docs/decisions/0005-tracing-and-cost-per-request.md).
 | Confirmation gate | Action intents; only the human's token can confirm (fixture ✅ 19 Dec; real ledger ✅ 15 Dec) | ✅ |
 | Gateway | 2-provider fallback, retries, breaker ✅ 24 Dec; per-user token bucket ✅ 25 Dec; tracing + cost/latency logs ✅ 26 Dec | ✅ |
 | Evals | 50 cases graded on outcomes, replayed in CI ✅ 28 Dec (200 by Feb) | ✅ |
+| Streaming, MCP server | answers stream; fallback only before the first word; the agent's tools over MCP | ✅ 11–17 Jan (done 16 Dec) |
 | Semantic cache | pgvector (behind a `VectorIndex` interface) | January |
 
 ## Limitations
 
-- **Small local model, slow laptop.** Qwen3 4B takes ~10–25 s per call here, so legitimate multi-step disputes
-  hit the 60 s limit (part of the 2/5). It also garbles one fraud reason ("89 times the usual payment" became
+- **Small local model, slow laptop.** Qwen3 4B takes ~10–25 s per call here, so a legitimate multi-step dispute
+  can hit the 60 s limit (1 of 5 in the latest run). It also garbles one fraud reason ("89 times the usual payment" became
   "matches the usual pattern") in every demo run. Next: a held-out eval case for it; a bigger or faster model via
   the gateway.
 - **The eval was tuned on itself.** Failures were fixed after seeing them, so 46/50 overstates performance on new
@@ -333,8 +360,11 @@ ADR: [`0005`](docs/decisions/0005-tracing-and-cost-per-request.md).
 - **Dev credentials.** Static tokens; the signed-in account comes from an environment variable, not a login.
 - **Cloud fallback** is tested against an OpenAI-compatible endpoint (Ollama's `/v1`), not yet against a paid
   provider (no API key used, on purpose).
-- **Hidden reasoning tokens:** ~510 output tokens for a two-sentence answer; not yet investigated.
-- **Not built yet:** semantic cache, streaming, MCP server (January).
+- **Hidden reasoning (explained 16 Dec):** the model is Qwen3-4B *Thinking-2507*, which always reasons; `/no_think`
+  has no effect on it. ~480 of a ~500-token answer call is hidden reasoning, which is most of the latency and why
+  streaming saves only ~0.5 s. Next: compare a non-reasoning model on the same 50 cases.
+- **MCP:** stdio only (a remote server would need OAuth); one account per server process.
+- **Not built yet:** semantic cache (January).
 
 ## Develop
 

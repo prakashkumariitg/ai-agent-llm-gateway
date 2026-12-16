@@ -33,9 +33,31 @@ def build_llm(settings: Settings) -> FallbackChat:
     return load_gateway(env=env)
 
 
-def build_agent(settings: Settings, clients: ClientFactory, on_step=None) -> Agent:
+def build_agent(settings: Settings, clients: ClientFactory, on_step=None, on_text=None) -> Agent:
     return Agent(build_llm(settings),
-                 ledger_tools(clients(settings.ledger_token), settings.account_id), on_step=on_step)
+                 ledger_tools(clients(settings.ledger_token), settings.account_id), on_step=on_step,
+                 on_text=on_text)
+
+
+class StreamPrinter:
+    """Prints streamed answer text as it arrives, on an 'agent:' line that the next step line closes."""
+
+    def __init__(self, started: float) -> None:
+        self.started = started
+        self.open = False
+        self.turn_text = ""                            # text streamed since the last step: the answer, if final
+
+    def text(self, piece: str) -> None:
+        if not self.open:
+            print(f"[{time.monotonic() - self.started:5.1f}s] agent: ", end="")
+            self.open = True
+        self.turn_text += piece
+        print(piece, end="", flush=True)
+
+    def end_line(self) -> None:
+        if self.open:
+            print()
+            self.open = False
 
 
 def fixture_setup(settings: Settings) -> tuple[Settings, ClientFactory]:
@@ -82,32 +104,46 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--confirm", choices=["ask", "yes", "no"], default="ask",
                         help="how the payment-app step answers confirmation prompts (default: ask)")
     parser.add_argument("--fixture", action="store_true", help="use the built-in fixture ledger (no servers)")
+    parser.add_argument("--no-stream", action="store_true", help="print the answer only when it is complete")
     args = parser.parse_args(argv)
     tracing = setup_tracing("agent-gateway")           # only if TRACING_EXPORT=true; otherwise a no-op
     settings = Settings.from_env()
     settings, clients = fixture_setup(settings) if args.fixture else (settings, real_ledger(settings))
     started = time.monotonic()
+    printer = StreamPrinter(started)
 
     def show(step: Step) -> None:
+        printer.end_line()
         t = f"[{time.monotonic() - started:5.1f}s]"
         if step.kind == "tool_call":
             print(f"{t} model asks for tool: {step.name}({json.dumps(step.data)})")
         elif step.kind == "tool_result":
             print(f"{t} tool result:          {json.dumps(step.data, ensure_ascii=False)}")
         elif step.kind == "correction":
-            print(f"{t} correction: model wrote a tool call as text; asked it to use a real call")
+            print(f"{t} correction: model wrote a tool call as text; asked it to use a real call"
+                  + (" (the text above was not the answer)" if printer.turn_text else ""))
         elif step.kind == "stopped":
             print(f"{t} STOPPED: {step.name}")
+        if step.kind != "answer":
+            printer.turn_text = ""                     # what was streamed so far wasn't the final answer
 
     print(f"models={build_llm(settings).model}  ledger={settings.ledger_url}  account={settings.account_id}")
     print(f"user: {args.question}")
     limiter = load_limiter(read_config(env=dict(os.environ)), dict(os.environ))
     # The signed-in account is the rate-limit key: it comes from authentication, never from the request.
-    agent = RateLimitedAgent(build_agent(settings, clients, on_step=show), limiter, settings.account_id)
+    inner = build_agent(settings, clients, on_step=show, on_text=None if args.no_stream else printer.text)
+    agent = RateLimitedAgent(inner, limiter, settings.account_id)
     result, record = run_observed(agent, args.question, settings.account_id)
-    print(f"agent: {result.answer}")
+    if printer.turn_text.strip() == result.answer.strip():
+        printer.end_line()                             # the answer is already on screen, streamed
+    else:
+        printer.end_line()
+        print(f"agent: {result.answer}")
     answered_by = ", ".join(result.providers) or "-"
-    print(f"({result.stopped_reason}, {time.monotonic() - started:.1f}s, model calls answered by: {answered_by})")
+    first = record.get("answer_first_token_ms")
+    print(f"({result.stopped_reason}, {time.monotonic() - started:.1f}s"
+          + (f", answer's first words after {first / 1000:.1f}s of its model call" if first is not None else "")
+          + f", model calls answered by: {answered_by})")
     d = agent.last_decision
     print(f"(rate limit: {'allowed' if d.allowed else 'refused'}, {d.remaining:.2f} of {d.limit} tokens left"
           + (", Redis down: local bucket used" if limiter.fail_open_count else "") + ")")

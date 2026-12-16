@@ -2,6 +2,10 @@
 
 Hard limits stop runaway loops: max steps, a time budget, the same call repeated twice in a row, and a budget of
 corrections (bad tool calls the model is asked to fix).
+
+With on_text, every model call is streamed and its visible text handed on as it arrives. Tools still run only
+after a call has finished, with complete arguments. In practice only the final answer has visible text; tool-calling
+turns have none.
 """
 
 from __future__ import annotations
@@ -15,7 +19,7 @@ from dataclasses import dataclass, field
 import httpx
 from opentelemetry.trace import StatusCode
 
-from agent_gateway.llm import ChatModel, Failure, LLMError, ProviderError
+from agent_gateway.llm import ChatModel, Failure, LLMError, ProviderError, StreamCutOff, TextSink
 from agent_gateway.telemetry import GEN_AI_TOOL_NAME, TRACER
 from agent_gateway.tools import CORRECTABLE_ERRORS, ToolRegistry
 
@@ -52,7 +56,7 @@ class Step:
 class AgentResult:
     answer: str
     stopped_reason: str  # "answered" | "max_steps" | "timeout" | "repeated_call" | "invalid_tool_calls"
-    #               | "llm_unavailable" | "llm_request_rejected"
+    #               | "llm_unavailable" | "llm_request_rejected" | "answer_cut_off"
     steps: list[Step] = field(default_factory=list)
     providers: list[str] = field(default_factory=list)   # which provider answered each model call, in order
     llm_calls: list[dict] = field(default_factory=list)  # per model call: provider, tokens, cost, attempts, ms
@@ -63,6 +67,7 @@ class Agent:
                  max_steps: int = 6, time_limit_s: float = 60.0, max_corrections: int = 2,
                  parallel_tool_calls: bool = False,
                  on_step: Callable[[Step], None] | None = None,
+                 on_text: TextSink | None = None,
                  clock: Callable[[], float] = time.monotonic) -> None:
         self.llm = llm
         self.tools = tools
@@ -72,6 +77,7 @@ class Agent:
         self.max_corrections = max_corrections
         self.parallel_tool_calls = parallel_tool_calls
         self.on_step = on_step or (lambda step: None)
+        self.on_text = on_text
         self.clock = clock
 
     def run(self, question: str) -> AgentResult:
@@ -98,6 +104,9 @@ class Agent:
                 answer = ("I prepared this request, and it needs your confirmation in the app before anything "
                           "happens: " + " ".join(prepared) + f" (I couldn't finish my reply: "
                           f"{reason.replace('_', ' ')}.)")
+            elif reason == "answer_cut_off":
+                answer = ("My answer was cut off before it finished (the model stopped responding), so don't rely "
+                          "on the part above. Please ask again.")
             else:
                 answer = (f"Sorry, I couldn't complete that request ({reason.replace('_', ' ')}). "
                           "Please try again.")
@@ -109,7 +118,13 @@ class Agent:
                 return stop("timeout")
 
             try:
-                reply = self.llm.chat(messages, self.tools.schemas())
+                if self.on_text is not None and hasattr(self.llm, "chat_stream"):
+                    reply = self.llm.chat_stream(messages, self.tools.schemas(), self.on_text)
+                else:
+                    reply = self.llm.chat(messages, self.tools.schemas())
+            except StreamCutOff as e:                     # part of the answer was shown, then the model failed
+                record(Step("error", "answer_cut_off", str(e)))
+                return stop("answer_cut_off")
             except ProviderError as e:
                 if e.kind is Failure.BAD_REQUEST:         # our request is malformed: a bug, not an outage
                     record(Step("error", "llm_request_rejected", str(e)))
@@ -123,7 +138,8 @@ class Agent:
                 providers.append(reply.provider)
             llm_calls.append({"provider": reply.provider or "unknown", "input_tokens": reply.usage.input_tokens,
                               "output_tokens": reply.usage.output_tokens, "cost_inr": reply.cost_inr,
-                              "attempts": reply.attempts, "latency_ms": reply.latency_ms})
+                              "attempts": reply.attempts, "latency_ms": reply.latency_ms,
+                              "first_token_ms": reply.first_token_ms})
 
             if not reply.tool_calls:
                 # A small model sometimes *writes* a call ("get_balance()") instead of making one. Nudge it once.

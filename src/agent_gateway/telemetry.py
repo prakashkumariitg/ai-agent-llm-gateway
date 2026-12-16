@@ -96,6 +96,9 @@ def request_record(result, trace_id: str | None, user: str, latency_ms: float) -
         "output_tokens": sum(c["output_tokens"] or 0 for c in calls),
         "cost_inr_est": round(sum(c["cost_inr"] for c in calls), 6),
         "llm_ms": round(sum(c["latency_ms"] for c in calls), 1),
+        # streamed answers: from the start of the final model call to its first visible text
+        "answer_first_token_ms": (round(calls[-1]["first_token_ms"], 1)
+                                  if calls and calls[-1].get("first_token_ms") is not None else None),
         "tool_calls": [s.name for s in result.steps if s.kind == "tool_call"],
     }
 
