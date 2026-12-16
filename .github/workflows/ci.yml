@@ -11,8 +11,14 @@ jobs:
         image: redis:7-alpine
         ports: ["6379:6379"]
         options: --health-cmd "redis-cli ping" --health-interval 2s --health-timeout 2s --health-retries 15
+      postgres:                                             # the semantic cache's pgvector store
+        image: pgvector/pgvector:pg16
+        env: {POSTGRES_USER: dev, POSTGRES_PASSWORD: devpass, POSTGRES_DB: agent}
+        ports: ["5432:5432"]
+        options: --health-cmd "pg_isready -U dev -d agent" --health-interval 2s --health-timeout 2s --health-retries 20
     env:
       REQUIRE_REDIS: "1"                                    # Redis tests must run in CI, never skip
+      REQUIRE_PG: "1"                                       # pgvector store checked against the exact store
       REQUIRE_CONTRACT: "1"                                 # the eval's fixture ledger is checked against it
       REQUIRE_RECORDING: "1"                                # the 50-case eval replays the committed recording
       LEDGER_CONTRACT: ${{ github.workspace }}/platform/contracts/ledger-openapi.yaml

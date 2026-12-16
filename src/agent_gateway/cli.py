@@ -16,6 +16,7 @@ from agent_gateway.config import Settings
 from agent_gateway.gateway import FallbackChat, load_gateway, read_config
 from agent_gateway.ledger import LedgerClient
 from agent_gateway.ratelimit import RateLimitedAgent, load_limiter
+from agent_gateway.semantic_cache import CachedAgent, OllamaEmbedder, PgVectorStore, SemanticCache
 from agent_gateway.telemetry import run_observed, setup_tracing
 from agent_gateway.tools import ledger_tools
 
@@ -105,6 +106,7 @@ def main(argv: list[str] | None = None) -> None:
                         help="how the payment-app step answers confirmation prompts (default: ask)")
     parser.add_argument("--fixture", action="store_true", help="use the built-in fixture ledger (no servers)")
     parser.add_argument("--no-stream", action="store_true", help="print the answer only when it is complete")
+    parser.add_argument("--cache", action="store_true", help="semantic cache in pgvector ([cache] in gateway.toml)")
     args = parser.parse_args(argv)
     tracing = setup_tracing("agent-gateway")           # only if TRACING_EXPORT=true; otherwise a no-op
     settings = Settings.from_env()
@@ -132,6 +134,16 @@ def main(argv: list[str] | None = None) -> None:
     limiter = load_limiter(read_config(env=dict(os.environ)), dict(os.environ))
     # The signed-in account is the rate-limit key: it comes from authentication, never from the request.
     inner = build_agent(settings, clients, on_step=show, on_text=None if args.no_stream else printer.text)
+    config = read_config(env=dict(os.environ))
+    cached = None
+    if args.cache:
+        from agent_gateway.gateway import expand
+        c = {k: expand(v, dict(os.environ)) for k, v in config.get("cache", {}).items()}
+        cache = SemanticCache(OllamaEmbedder(settings.ollama_url, c.get("embed_model", "nomic-embed-text")),
+                              PgVectorStore(c["db"]),
+                              ledger_tools(clients(settings.ledger_token), settings.account_id),
+                              float(c.get("threshold", 0.94)))
+        inner = cached = CachedAgent(inner, cache, settings.account_id)   # the user from sign-in, never the text
     agent = RateLimitedAgent(inner, limiter, settings.account_id)
     result, record = run_observed(agent, args.question, settings.account_id)
     if printer.turn_text.strip() == result.answer.strip():
@@ -139,6 +151,11 @@ def main(argv: list[str] | None = None) -> None:
     else:
         printer.end_line()
         print(f"agent: {result.answer}")
+    if cached is not None and cached.last_lookup is not None:
+        lk = cached.last_lookup
+        timing = ", ".join(f"{k} {v:.0f} ms" for k, v in lk.ms.items())
+        sim = f"similarity {lk.similarity:.3f}" if lk.similarity is not None else "no stored question"
+        print(f"(cache: {lk.reason}, {sim}" + (f" to {lk.entry.question!r}" if lk.entry else "") + f"; {timing})")
     answered_by = ", ".join(result.providers) or "-"
     first = record.get("answer_first_token_ms")
     print(f"({result.stopped_reason}, {time.monotonic() - started:.1f}s"

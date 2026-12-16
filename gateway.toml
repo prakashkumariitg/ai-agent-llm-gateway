@@ -6,7 +6,7 @@
 [[providers]]
 name = "local"
 kind = "ollama"
-base_url = "${OLLAMA_URL:-http://localhost:11434}"
+base_url = "${OLLAMA_URL:-http://127.0.0.1:11434}"   # not localhost: on Windows it tries IPv6 first, +2 s per connection
 model = "${AGENT_MODEL:-qwen3:4b}"
 connect_timeout_s = 2      # not running? find out in 2 s, not 120
 timeout_s = 120            # generation (and a cold model load) is slow but legitimate
@@ -44,6 +44,13 @@ max_retry_after_s = 5      # 429 "retry after 45 s"? don't wait: fall back
 capacity = 5               # a burst of up to 5 questions...
 refill_per_minute = 10     # ...and at most 10 a minute in the long run
 redis_url = "${AGENT_REDIS_URL:-redis://localhost:6379/1}"   # Redis down? falls back to a per-process bucket
+
+[cache]                    # semantic cache (python -m agent_gateway --cache): pgvector + an embedding model
+embed_model = "nomic-embed-text"
+# Chosen on the tuning half of evals/cache_questions.json as the lowest threshold with no wrong hits (16 Dec);
+# held-out: 10% hit rate, 0/3 wrong. At 0.80 the tuning half had 38% wrong hits. See python -m agent_gateway.cache_eval.
+threshold = 0.94
+db = "${AGENT_CACHE_DB:-postgresql://dev:devpass@localhost:5432/agent}"
 
 [breaker]
 failures = 3               # in a row, then skip the provider...

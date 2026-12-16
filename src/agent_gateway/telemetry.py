@@ -111,7 +111,7 @@ def run_observed(agent, question: str, user_id: str, env: Mapping[str, str] | No
         span.set_attribute("enduser.pseudo.id", user)
         result = agent.run(question)
         span.set_attribute("agent.outcome", result.stopped_reason)
-        if result.stopped_reason not in ("answered", "rate_limited"):
+        if result.stopped_reason not in ("answered", "rate_limited", "cache_hit"):
             span.set_status(trace.StatusCode.ERROR, result.stopped_reason)
         trace_id = current_trace_id()
     record = request_record(result, trace_id, user, (time.perf_counter() - started) * 1000)

@@ -20,6 +20,7 @@ Requests go through a hand-written LLM gateway with provider fallback, rate limi
 | 50 requests at once against a limit of 5 | **exactly 5 allowed** | the check-and-take runs as one Lua script in Redis; a plain read-then-write version lets all 50 through (also a test) |
 | Streaming the answer | first visible word at a median **93%** of the answer's model call; saves **0.5 s** (3% of a question) | the local model (Qwen3-4B Thinking-2507) writes ~480 hidden reasoning tokens before a two-sentence answer, so streaming barely helps; a non-reasoning model is the real lever. Machine not quiet during the run (ratios quoted) |
 | Another AI app (MCP host) using the agent's tools | lists the 5 tools, reads the balance, prepares a dispute; **can't confirm** (no tool, and 403 on the agent's token) | official MCP SDK client over stdio, as Claude Code starts it; same tool code and schemas as the agent |
+| Semantic cache: same meaning, stored answer | held-out paraphrases: **10% served, 0 wrong** at threshold 0.94; at a "typical" 0.80, **38% of hits were wrong answers** | embeddings match topic, not direction ("Has Ravi paid me?" ≈ "Did I pay Ravi?" at 0.93); every hit re-checks the ledger facts it used (86 ms per hit vs ~15 s for the model), so a changed balance is never served; repeats of the same question hit at any threshold |
 | Cost and time of each question | one trace and one log line: e.g. model **11.3 s**, ledger **9 ms**, 1,993 tokens in / 510 out | the model is almost all the time; ₹0 locally (cloud prices configurable) |
 
 ```mermaid
@@ -39,8 +40,9 @@ flowchart LR
     app([Payment app, human]) -->|"confirm with the human token"| ledger
     host([Other AI apps<br/>MCP hosts]) -->|"MCP over stdio"| mcp["MCP server<br/>same tools, agent token"]
     mcp -->|"read + propose"| ledger
-    cache["Semantic cache (pgvector)<br/>planned"]:::planned
-    agent -.- cache
+    cache["Semantic cache<br/>pgvector, re-checked on hit"]
+    agent --> cache
+    cache --> pg[("Postgres + pgvector")]
     classDef planned stroke-dasharray: 5 5,color:#777
 ```
 
@@ -296,6 +298,24 @@ holds the **agent's** token and refuses the human's; there is no confirm tool, a
 confirm with this token anyway. A failed tool returns `is_error` so the host's model can correct itself; an
 unknown tool is a protocol error. ADR [`0008`](docs/decisions/0008-mcp-server-for-the-agents-tools.md).
 
+### Semantic cache (`semantic_cache.py`, `--cache`)
+
+Question → embedding (`nomic-embed-text`) → nearest stored question **of this user** (pgvector, exact scan) →
+similarity ≥ 0.94 → **re-run the read-only tool calls the stored answer used**; serve it only if the facts are
+unchanged. Answers that prepared an action, read an intent, used a failed call or didn't finish are never stored.
+
+Measured with `python -m agent_gateway.cache_eval` on 130 labelled questions (paraphrase groups plus deliberate
+near-misses), threshold and prefix chosen on a tuning half, reported on the other half:
+
+| Threshold | Hit rate (held-out) | Wrong-hit rate (held-out) |
+|---|---|---|
+| 0.89 | 23% (7/30) | 0% (0/7) |
+| **0.94** | **10% (3/30)** | **0% (0/3)** |
+| 0.97 | 7% (2/30) | 0% (0/2) |
+
+On the tuning half a threshold of 0.80 gave 33% hits, 38% of them wrong. ADR
+[`0009`](docs/decisions/0009-semantic-cache-validated-on-hit.md).
+
 ### Per-user rate limit (`ratelimit.py`)
 
 A **token bucket** per signed-in account, checked **before** the agent runs, so a refused request costs one
@@ -347,7 +367,7 @@ ADR: [`0005`](docs/decisions/0005-tracing-and-cost-per-request.md).
 | Gateway | 2-provider fallback, retries, breaker ✅ 24 Dec; per-user token bucket ✅ 25 Dec; tracing + cost/latency logs ✅ 26 Dec | ✅ |
 | Evals | 50 cases graded on outcomes, replayed in CI ✅ 28 Dec (200 by Feb) | ✅ |
 | Streaming, MCP server | answers stream; fallback only before the first word; the agent's tools over MCP | ✅ 11–17 Jan (done 16 Dec) |
-| Semantic cache | pgvector (behind a `VectorIndex` interface) | January |
+| Semantic cache | pgvector, validated on hit; hit and wrong-hit rates measured | ✅ 18–24 Jan (done 16 Dec) |
 
 ## Limitations
 
@@ -366,7 +386,9 @@ ADR: [`0005`](docs/decisions/0005-tracing-and-cost-per-request.md).
   model time per question) but passed 36/50, leaked its system prompt and once told the user to confirm a dispute it
   never prepared. Kept the reasoning model; next: tune for Instruct and judge on held-out cases.
 - **MCP:** stdio only (a remote server would need OAuth); one account per server process.
-- **Not built yet:** semantic cache (January).
+- **Semantic cache hits few paraphrases.** With `nomic-embed-text`, a threshold with no wrong hits serves 10% of
+  held-out paraphrases; the labelled set is small (wide intervals). Next: a stronger embedding model and a guard on
+  direction and amounts, measured on the same split.
 
 ## Develop
 
@@ -378,7 +400,7 @@ AGENT_LIVE=1 pytest -q tests/test_live.py   # end-to-end with real Ollama + Pris
 AGENT_GATEWAY_CONFIG=my-gateway.toml python -m agent_gateway.evals   # evals through any provider setup
 ```
 
-Shared services (Postgres + pgvector, Redis) come from [`../0-dev-platform`](../0-dev-platform).
+Shared services (Postgres + pgvector for the cache, Redis) come from [`../0-dev-platform`](../0-dev-platform).
 
 ## Design decisions
 

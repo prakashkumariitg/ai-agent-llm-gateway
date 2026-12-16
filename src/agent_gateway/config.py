@@ -8,7 +8,7 @@ from dataclasses import dataclass
 
 @dataclass(frozen=True)
 class Settings:
-    ollama_url: str = "http://localhost:11434"
+    ollama_url: str = "http://127.0.0.1:11434"     # not localhost: on Windows it tries IPv6 first, +2 s each time
     model: str = "qwen3:4b"
     # Default: the Prism mock of the contract (0-dev-platform). The real ledger: LEDGER_URL=http://localhost:8080.
     ledger_url: str = "http://localhost:4010"
