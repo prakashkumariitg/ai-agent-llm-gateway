@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import enum
 import json
+import socket
 import threading
 import time
 from collections.abc import Callable, Iterator
@@ -173,7 +174,10 @@ def post_json(http: httpx.Client, provider: str, path: str, body: dict) -> dict:
 class _Watchdog:
     """Two different waits in one stream: the first chunk may take long (the model loads, reads the prompt), but
     once chunks flow a long gap means the stream is dead. httpx fixes one read timeout per request, so a second
-    thread enforces both: it closes the response when the current deadline passes, which ends a blocked read."""
+    thread enforces both: when the current deadline passes it shuts the socket down, which ends a blocked read.
+
+    shutdown(), not just close(): closing a socket from another thread wakes a blocked recv() on Windows but NOT
+    on Linux, where the reader would wait on (found by CI: the test passed on Windows, hung 10 s on Linux)."""
 
     def __init__(self, response: httpx.Response, first_chunk_s: float, stall_s: float) -> None:
         self.response, self.stall_s = response, stall_s
@@ -199,10 +203,20 @@ class _Watchdog:
             remaining = self.deadline - time.monotonic()
             if remaining <= 0:
                 self.fired = "stall" if self.got_chunk else "first_chunk"
-                self.response.close()
+                self._interrupt()
                 return
             self._wake.wait(remaining)
             self._wake.clear()
+
+    def _interrupt(self) -> None:
+        stream = self.response.extensions.get("network_stream")       # absent for in-memory test transports
+        sock = stream.get_extra_info("socket") if stream is not None else None
+        if sock is not None:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)    # the blocked recv() returns at once, on every OS
+            except OSError:
+                pass                               # already closed by the other side
+        self.response.close()
 
     def stop(self) -> None:
         self._done = True

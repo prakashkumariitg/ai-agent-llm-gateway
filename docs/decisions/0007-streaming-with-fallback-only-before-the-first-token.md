@@ -51,3 +51,6 @@ The gateway already retries and falls back between providers; streaming changes 
 - Found while measuring: the first watchdog slept on until the first-chunk deadline even after the first chunk,
   so a stall right after it would have taken 60 s, not 10 s, to detect. The mock test passed by a race and the
   real-socket test by a loose bound; both tightened, and the bug, put back, now fails the real-socket test.
+- Found by CI: closing the socket from the watchdog thread woke the blocked read on Windows but not on Linux (the
+  test hung 10 s on GitHub's runner). The watchdog now calls `shutdown()` on the socket first, which wakes a blocked
+  `recv()` on every OS; checked in a Linux container and in CI. Production runs on Linux, so this mattered.
