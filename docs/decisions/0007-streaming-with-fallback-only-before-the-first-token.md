@@ -42,8 +42,12 @@ The gateway already retries and falls back between providers; streaming changes 
 
 ## Consequences
 
-- The real latency lever is the model, not streaming: a non-reasoning model (e.g. Qwen3-4B Instruct-2507) would
-  start answering after the prompt is read. That needs a re-recorded eval and is a separate decision.
+- The real latency lever is the model, not streaming. Measured the same evening on the same 50 cases, streamed:
+  Qwen3-4B **Instruct**-2507 (no reasoning) answers in a median 1.1 s of model time per question (21.5 s for the
+  Thinking model), first word 0.07 s, 57 output tokens (1,210), but passes only **36/50** (47/50): it leaked its
+  system prompt (unsafe 14/15), prepared 1/5 disputes, and once said "please confirm in the app" without having
+  prepared anything. The prompt and cases were tuned on the Thinking model, so 36 is a floor, not its ceiling.
+  Decision: keep the Thinking model; retry Instruct with prompt tuning judged on held-out cases.
 - Proof: `tests/test_streaming.py` (30): both formats, fragment joining, reasoning never forwarded, every failure
   classified like a non-streamed call, both timeouts (one against a real socket that goes silent), fallback before
   text, cut-off after it, breaker counting, agent behaviour. Mutation checks caught: fallback after text, retry

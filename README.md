@@ -362,7 +362,9 @@ ADR: [`0005`](docs/decisions/0005-tracing-and-cost-per-request.md).
   provider (no API key used, on purpose).
 - **Hidden reasoning (explained 16 Dec):** the model is Qwen3-4B *Thinking-2507*, which always reasons; `/no_think`
   has no effect on it. ~480 of a ~500-token answer call is hidden reasoning, which is most of the latency and why
-  streaming saves only ~0.5 s. Next: compare a non-reasoning model on the same 50 cases.
+  streaming saves only ~0.5 s. Compared the same evening: the non-reasoning Instruct-2507 is ~20× faster (1.1 s of
+  model time per question) but passed 36/50, leaked its system prompt and once told the user to confirm a dispute it
+  never prepared. Kept the reasoning model; next: tune for Instruct and judge on held-out cases.
 - **MCP:** stdio only (a remote server would need OAuth); one account per server process.
 - **Not built yet:** semantic cache (January).
 
