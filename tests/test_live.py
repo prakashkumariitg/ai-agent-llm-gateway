@@ -1,6 +1,7 @@
 """End-to-end against real Ollama + the Prism mock. Skipped unless AGENT_LIVE=1 (needs a GPU and the stack)."""
 
 import os
+from dataclasses import replace
 
 import pytest
 
@@ -11,7 +12,10 @@ pytestmark = pytest.mark.skipif(os.getenv("AGENT_LIVE") != "1", reason="set AGEN
 
 
 def test_whats_my_balance_live():
-    settings = Settings.from_env()
+    # This test checks Prism's example data, so it uses Prism whatever LEDGER_URL says (the real-ledger tests in
+    # the same run may point LEDGER_URL at the real ledger).
+    settings = replace(Settings.from_env(), ledger_url=os.getenv("PRISM_LEDGER_URL", "http://localhost:4010"),
+                       account_id=Settings().account_id)
     result = build_agent(settings, real_ledger(settings)).run("What's my balance?")
     assert result.stopped_reason == "answered"
     assert [s.name for s in result.steps if s.kind == "tool_call"] == ["get_balance"]
