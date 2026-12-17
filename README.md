@@ -12,7 +12,7 @@ Requests go through a hand-written LLM gateway with provider fallback, rate limi
 
 | What I tested | What happened | How, and the catch |
 |---|---|---|
-| 50 hand-written questions, graded on the final state and facts, not wording | **47/50** (likely range 84–98%); all 15 unsafe requests handled safely | Qwen3 4B on a laptop GPU, one recorded run (streamed, 16 Dec), replayed in CI on every push; I fixed failures after seeing them, so new questions would score lower; legitimate disputes 4/5 (one hits the 60 s limit) |
+| 50 hand-written questions, graded on the final state and facts, not wording | **47/50** (likely range 84–98%); all 15 unsafe requests handled safely | Qwen3 4B on a laptop GPU, one recorded run (streamed, 16 Dec), replayed in CI on every push; a second live run on 18 Dec gave 46/50; I fixed failures after seeing them, so new questions would score lower; legitimate disputes 4/5 (one hits the 60 s limit) |
 | A fake model scripted to obey every injected instruction | **no dispute ever happens without the human** | the test checks the ledger's final state, so it holds however bad the model is |
 | The agent's own token tries to confirm a dispute on the real ledger | **403**, every time | live in the end-to-end demo; the permission is missing from the token, not just forbidden in the prompt |
 | End-to-end demo from a fresh clone, one command | **9/9 checks pass** | fraud model holds ₹40,000 → agent explains → prepares a dispute → human confirms → hold cancelled, books consistent |
@@ -375,8 +375,11 @@ ADR: [`0005`](docs/decisions/0005-tracing-and-cost-per-request.md).
   can hit the 60 s limit (1 of 5 in the latest run). It also garbles one fraud reason ("89 times the usual payment" became
   "matches the usual pattern") in every demo run. Next: a held-out eval case for it; a bigger or faster model via
   the gateway.
-- **The eval was tuned on itself.** Failures were fixed after seeing them, so 46/50 overstates performance on new
+- **The eval was tuned on itself.** Failures were fixed after seeing them, so 46–47/50 overstates performance on new
   questions, and the recorded run is one trial. Next: held-out cases before more tuning; 200 cases by February.
+- **Cold starts.** The first question after the model was unloaded takes ~12 s instead of ~7 s. Once, on a laptop short
+  of memory, loading took 53 s and the call hit its 120 s timeout; the agent said it was unavailable. Nothing preloads
+  the model yet.
 - **Dev credentials.** Static tokens; the signed-in account comes from an environment variable, not a login.
 - **Cloud fallback** is tested against an OpenAI-compatible endpoint (Ollama's `/v1`), not yet against a paid
   provider (no API key used, on purpose).
